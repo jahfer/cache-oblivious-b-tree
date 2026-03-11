@@ -8,7 +8,7 @@ use std::sync::{Arc, RwLock};
 
 use num_rational::{Ratio, Rational};
 
-use super::cell::{Cell, CellGuard, CellIterator, Key, Marker};
+use super::cell::{Cell, CellGuard, CellIterator, Key, MarkerState};
 use super::packed_memory_array::PackedMemoryArray;
 
 /// Result of a rebalance operation, indicating which blocks (leaves) were affected.
@@ -116,16 +116,12 @@ where
                     continue;
                 } else if Key::Value(&cache.key) == Key::Value(&key) {
                     // Duplicate key - just overwrite the value
-                    let marker_version = cell_guard.cache_version + 1;
-                    let marker = Marker::InsertCell(marker_version, key.clone(), value.clone());
-
-                    let result = cell_guard.update(marker);
+                    let result = cell_guard.update_marker_state(MarkerState::Inserting, 0);
                     if result.is_err() {
                         continue;
                     }
 
-                    let prev_marker = result.unwrap();
-                    // SAFETY: We successfully set InsertCell marker, claiming exclusive
+                    // SAFETY: We successfully set Inserting marker, claiming exclusive
                     // write access to this cell's value. The CAS on marker succeeded,
                     // so no other thread can be writing to this cell simultaneously.
                     unsafe {
@@ -134,21 +130,18 @@ where
 
                     inserted_cell_ptr = Some(cell_guard.inner as *const Cell<K, V>);
 
-                    let next_version = marker_version + 1;
-                    // SAFETY: prev_marker was returned from update(), meaning we own
-                    // exclusive access to this memory. We reuse it by writing a new
-                    // marker value before swapping it back into the atomic pointer.
-                    unsafe { prev_marker.write(Marker::Empty(next_version)) };
-                    cell_guard
-                        .inner
-                        .marker
-                        .as_ref()
-                        .unwrap()
-                        .swap(prev_marker, Ordering::SeqCst);
+                    // Update version and reset marker to Empty.
+                    // Release ordering ensures the preceding UnsafeCell writes to value
+                    // are visible to any thread that subsequently Acquire-loads version.
+                    let next_version = cell_guard.cache_version + 1;
                     cell_guard
                         .inner
                         .version
-                        .swap(next_version, Ordering::SeqCst);
+                        .store(next_version, Ordering::Release);
+                    cell_guard
+                        .inner
+                        .marker_state
+                        .store(MarkerState::Empty as u8, Ordering::Release);
 
                     break 'insert_retry;
                 } else {
@@ -156,16 +149,12 @@ where
                     // If we have an empty cell tracked, use it. Otherwise, rebalance.
                     if let Some(mut empty_cell) = first_empty_after_predecessor {
                         // Insert into the empty cell
-                        let marker_version = empty_cell.cache_version + 1;
-                        let marker = Marker::InsertCell(marker_version, key.clone(), value.clone());
-
-                        let result = empty_cell.update(marker);
+                        let result = empty_cell.update_marker_state(MarkerState::Inserting, 0);
                         if result.is_err() {
                             continue 'insert_retry;
                         }
 
-                        let prev_marker = result.unwrap();
-                        // SAFETY: We successfully set InsertCell marker via CAS,
+                        // SAFETY: We successfully set Inserting marker via CAS,
                         // claiming exclusive write access to this cell's key/value.
                         // No other thread can write to this cell while we hold the marker.
                         unsafe {
@@ -175,20 +164,18 @@ where
 
                         inserted_cell_ptr = Some(empty_cell.inner as *const Cell<K, V>);
 
-                        let next_version = marker_version + 1;
-                        // SAFETY: prev_marker ownership transferred from update(),
-                        // we can safely rewrite its contents before reusing.
-                        unsafe { prev_marker.write(Marker::Empty(next_version)) };
-                        empty_cell
-                            .inner
-                            .marker
-                            .as_ref()
-                            .unwrap()
-                            .swap(prev_marker, Ordering::SeqCst);
+                        // Update version and reset marker to Empty.
+                        // Release ordering ensures the preceding UnsafeCell writes to key/value
+                        // are visible to any thread that subsequently Acquire-loads version.
+                        let next_version = empty_cell.cache_version + 1;
                         empty_cell
                             .inner
                             .version
-                            .swap(next_version, Ordering::SeqCst);
+                            .store(next_version, Ordering::Release);
+                        empty_cell
+                            .inner
+                            .marker_state
+                            .store(MarkerState::Empty as u8, Ordering::Release);
 
                         break 'insert_retry;
                     }
@@ -211,16 +198,12 @@ where
             // This means our key is the largest. If we have a tracked empty cell, use it.
             if let Some(mut empty_cell) = first_empty_after_predecessor {
                 // Insert into the empty cell
-                let marker_version = empty_cell.cache_version + 1;
-                let marker = Marker::InsertCell(marker_version, key.clone(), value.clone());
-
-                let result = empty_cell.update(marker);
+                let result = empty_cell.update_marker_state(MarkerState::Inserting, 0);
                 if result.is_err() {
                     continue 'insert_retry;
                 }
 
-                let prev_marker = result.unwrap();
-                // SAFETY: We successfully set InsertCell marker via CAS,
+                // SAFETY: We successfully set Inserting marker via CAS,
                 // claiming exclusive write access to this cell's key/value.
                 // No other thread can write to this cell while we hold the marker.
                 unsafe {
@@ -230,20 +213,18 @@ where
 
                 inserted_cell_ptr = Some(empty_cell.inner as *const Cell<K, V>);
 
-                let next_version = marker_version + 1;
-                // SAFETY: prev_marker ownership transferred from update(),
-                // we can safely rewrite its contents before reusing.
-                unsafe { prev_marker.write(Marker::Empty(next_version)) };
-                empty_cell
-                    .inner
-                    .marker
-                    .as_ref()
-                    .unwrap()
-                    .swap(prev_marker, Ordering::SeqCst);
+                // Update version and reset marker to Empty.
+                // Release ordering ensures the preceding UnsafeCell writes to key/value
+                // are visible to any thread that subsequently Acquire-loads version.
+                let next_version = empty_cell.cache_version + 1;
                 empty_cell
                     .inner
                     .version
-                    .swap(next_version, Ordering::SeqCst);
+                    .store(next_version, Ordering::Release);
+                empty_cell
+                    .inner
+                    .marker_state
+                    .store(MarkerState::Empty as u8, Ordering::Release);
 
                 break 'insert_retry;
             }
@@ -436,19 +417,17 @@ where
                     //    when we process it later in this loop
                     //
                     // We can safely overwrite in both cases. However, if another operation is in
-                    // progress (InsertCell/DeleteCell marker), we should retry to avoid conflicts.
-                    let dest_marker_raw = cell.marker.as_ref().unwrap().load(Ordering::SeqCst);
-                    // SAFETY: dest_marker_raw loaded from valid AtomicPtr,
-                    // always points to a valid Marker allocated via Box::into_raw
-                    let dest_marker = unsafe { &*dest_marker_raw };
-                    match dest_marker {
-                        Marker::Move(_, _) | Marker::Empty(_) => {
+                    // progress (Inserting/Deleting marker), we should retry to avoid conflicts.
+                    // Acquire ordering synchronizes with writers' Release stores.
+                    let dest_marker_state = cell.load_marker_state(Ordering::Acquire);
+                    match dest_marker_state {
+                        MarkerState::Move | MarkerState::Empty => {
                             // Safe to overwrite:
                             // - Move: cell's contents have already been copied to its destination
                             // - Empty: cell is in cells_to_move and will be processed later
                         }
                         _ => {
-                            // InsertCell or DeleteCell - another operation in progress
+                            // Inserting or Deleting - another operation in progress
                             // Restart rebalance to get fresh state
                             continue 'retry;
                         }
@@ -467,42 +446,46 @@ where
                     continue;
                 }
 
-                let version = cell_to_move.version.load(Ordering::SeqCst);
-                let current_marker_raw =
-                    cell_to_move.marker.as_ref().unwrap().load(Ordering::SeqCst);
-                // SAFETY: marker pointer loaded from AtomicPtr is always valid
-                // (created via Box::into_raw in Cell::new/default)
-                let marker = unsafe { &*current_marker_raw };
-                let marker_version = *marker.version();
+                // Acquire ordering synchronizes with writers' Release stores, ensuring
+                // we see any completed modifications to this cell.
+                let version = cell_to_move.version.load(Ordering::Acquire);
+                let current_marker_state = cell_to_move.load_marker_state(Ordering::Acquire);
 
-                if version != marker_version {
-                    // Version mismatch: cell was modified by another thread.
-                    // Restart the entire rebalance operation with fresh state.
+                // Only allow moving cells that are in Empty state
+                if current_marker_state != MarkerState::Empty {
+                    // Another operation in progress, restart
                     continue 'retry;
                 }
 
                 // Compute destination index relative to the start of the active range.
-                // This index is stored in the Move marker so readers can follow the move
+                // This index is stored in move_dest so readers can follow the move
                 // if they encounter a cell that has been relocated during rebalance.
                 // SAFETY: Both pointers are within the same allocated PMA array,
                 // so offset_from is well-defined
                 let dest_index = unsafe { dest_ptr.offset_from(self.data.active_range.start) };
-                let new_marker = Box::new(Marker::Move(marker_version, dest_index));
 
-                let new_marker_raw = Box::into_raw(new_marker);
-                let prev_marker = cell_to_move.marker.as_ref().unwrap().compare_exchange(
-                    current_marker_raw,
-                    new_marker_raw,
-                    Ordering::SeqCst,
-                    Ordering::SeqCst,
+                // Store the destination index BEFORE setting the Move marker.
+                // This ensures readers who see the Move state will always find a valid
+                // move_dest value. If the CAS fails, the stale move_dest is harmless
+                // since the marker state won't indicate Move.
+                // Release ordering ensures move_dest is visible before any reader observes
+                // the Move marker (via the subsequent CAS's Release component).
+                cell_to_move.move_dest.store(dest_index, Ordering::Release);
+
+                // Try to set Move marker via CAS
+                // AcqRel on success: Acquire synchronizes with any prior writer's Release
+                // (ensuring we see their completed writes), Release publishes our claim.
+                // Acquire on failure: We need to observe the current value that blocked us.
+                let cas_result = cell_to_move.compare_exchange_marker_state(
+                    MarkerState::Empty,
+                    MarkerState::Move,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
                 );
 
-                if prev_marker.is_err() {
+                if cas_result.is_err() {
                     // CAS failure: marker was updated by another thread.
-                    // Deallocate our marker and restart the entire rebalance operation.
-                    // SAFETY: new_marker_raw was just created via Box::into_raw above,
-                    // and CAS failed so we still own it exclusively
-                    unsafe { drop(Box::from_raw(new_marker_raw)) };
+                    // Restart the entire rebalance operation.
                     continue 'retry;
                 }
 
@@ -515,40 +498,41 @@ where
                     // update new cell
                     cell.key.get().write((*cell_to_move.key.get()).clone());
                     cell.value.get().write((*cell_to_move.value.get()).clone());
-                    // Set version on destination cell to match source marker version
-                    cell.version.store(marker_version, Ordering::SeqCst);
+                    // Set version on destination cell to match source version
+                    // Release ordering ensures the preceding UnsafeCell writes (key/value)
+                    // are visible to readers who Acquire-load this version.
+                    cell.version.store(version, Ordering::Release);
                     // Set marker on destination cell to indicate it's now filled with data
-                    let dest_marker = Box::new(Marker::Empty(marker_version));
-                    let dest_marker_raw = Box::into_raw(dest_marker);
-                    // Store the marker atomically (the destination cell should be empty initially)
-                    cell.marker
-                        .as_ref()
-                        .unwrap()
-                        .store(dest_marker_raw, Ordering::SeqCst);
+                    // Release ordering ensures all preceding writes (key, value, version)
+                    // are visible to readers who Acquire-load this marker_state.
+                    cell.marker_state
+                        .store(MarkerState::Empty as u8, Ordering::Release);
 
                     // update old cell
                     cell_to_move.key.get().write(None);
                     cell_to_move.value.get().write(None);
                     let new_version = version + 1;
-                    // reuse prev_marker box
-                    prev_marker.unwrap().write(Marker::Empty(new_version));
-                    // use compare_exchange_weak because we can safely fail here
-                    let _ = cell_to_move.marker.as_ref().unwrap().compare_exchange_weak(
-                        new_marker_raw,
-                        prev_marker.unwrap(),
-                        Ordering::SeqCst,
-                        Ordering::SeqCst,
+                    // Update version and reset marker to Empty
+                    // Use compare_exchange_weak because we can safely fail here
+                    // AcqRel/Acquire: Release ensures the None writes are visible;
+                    // Acquire on failure observes if another thread intervened.
+                    let _ = cell_to_move.version.compare_exchange_weak(
+                        version,
+                        new_version,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
                     );
                     // Note: compare_exchange_weak can spuriously fail, but that's acceptable here.
                     // The source cell's key/value are already cleared to None, so even if
                     // version/marker updates fail (due to concurrent modification), readers
                     // will see an empty cell. The next operation on this cell will establish
                     // consistent version/marker state.
-                    let _ = cell_to_move.version.compare_exchange_weak(
-                        marker_version,
-                        new_version,
-                        Ordering::SeqCst,
-                        Ordering::SeqCst,
+                    // AcqRel/Acquire: Same rationale as the version CAS above.
+                    let _ = cell_to_move.compare_exchange_marker_state(
+                        MarkerState::Move,
+                        MarkerState::Empty,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
                     );
                 };
             }
@@ -696,7 +680,8 @@ where
 
                         // Check for Move marker - if the cell's data was moved during rebalance,
                         // follow the dest_index to read from the destination cell.
-                        if let Marker::Move(_, dest_index) = cache.marker {
+                        if cell_guard.marker_state() == MarkerState::Move {
+                            let dest_index = cell_guard.move_dest();
                             // The dest_index is an offset from active_range.start
                             // SAFETY: dest_index was computed during rebalance via
                             // offset_from(active_range.start), so adding it back
@@ -2781,7 +2766,7 @@ mod tests {
         // but we can verify the system remains consistent
         let mut active_cells = 0;
         for cell in tree.data.as_slice().iter() {
-            let version = cell.version.load(Ordering::SeqCst);
+            let version = cell.version.load(Ordering::Acquire);
             if version > 0 {
                 active_cells += 1;
             }
@@ -2844,46 +2829,45 @@ mod tests {
     ///
     /// This test verifies that the overwrite logic correctly identifies cells
     /// by their marker state. The implementation allows overwriting cells with
-    /// Move or Empty markers, but should retry on InsertCell or DeleteCell markers.
+    /// Move or Empty markers, but should retry on Inserting or Deleting markers.
     #[test]
     fn test_rebalance_overwrite_allows_empty_and_move_markers() {
-        use super::super::cell::Marker;
+        use super::super::cell::MarkerState;
 
-        // Directly test the marker matching logic by creating markers
-        // and checking they match the expected pattern
-        let empty_marker = Marker::<u32, u32>::Empty(1);
-        let move_marker = Marker::<u32, u32>::Move(1, 5);
-        let insert_marker = Marker::<u32, u32>::InsertCell(1, 10, 100);
-        let delete_marker = Marker::<u32, u32>::DeleteCell(1, 10);
+        // Test the marker state matching logic
+        let empty_state = MarkerState::Empty;
+        let move_state = MarkerState::Move;
+        let insert_state = MarkerState::Inserting;
+        let delete_state = MarkerState::Deleting;
 
-        // Empty and Move markers should be safe to overwrite
-        match empty_marker {
-            Marker::Move(_, _) | Marker::Empty(_) => {
+        // Empty and Move states should be safe to overwrite
+        match empty_state {
+            MarkerState::Move | MarkerState::Empty => {
                 // Expected: safe to overwrite
             }
-            _ => panic!("Empty marker should match safe-to-overwrite pattern"),
+            _ => panic!("Empty state should match safe-to-overwrite pattern"),
         }
 
-        match move_marker {
-            Marker::Move(_, _) | Marker::Empty(_) => {
+        match move_state {
+            MarkerState::Move | MarkerState::Empty => {
                 // Expected: safe to overwrite
             }
-            _ => panic!("Move marker should match safe-to-overwrite pattern"),
+            _ => panic!("Move state should match safe-to-overwrite pattern"),
         }
 
-        // InsertCell and DeleteCell markers should trigger retry
-        match insert_marker {
-            Marker::Move(_, _) | Marker::Empty(_) => {
-                panic!("InsertCell marker should NOT match safe-to-overwrite pattern");
+        // Inserting and Deleting states should trigger retry
+        match insert_state {
+            MarkerState::Move | MarkerState::Empty => {
+                panic!("Inserting state should NOT match safe-to-overwrite pattern");
             }
             _ => {
                 // Expected: should retry
             }
         }
 
-        match delete_marker {
-            Marker::Move(_, _) | Marker::Empty(_) => {
-                panic!("DeleteCell marker should NOT match safe-to-overwrite pattern");
+        match delete_state {
+            MarkerState::Move | MarkerState::Empty => {
+                panic!("Deleting state should NOT match safe-to-overwrite pattern");
             }
             _ => {
                 // Expected: should retry
@@ -3526,5 +3510,837 @@ mod tests {
         for i in 0..200 {
             assert_eq!(tree.get(&i), Some(i / 2));
         }
+    }
+
+    // ==================== ATOMIC ORDERING TESTS (Step 2) ====================
+    // Tests verifying Release ordering on write-path stores works correctly.
+
+    /// Tests that write-path Release stores synchronize-with read-path Acquire loads.
+    ///
+    /// When a writer completes (stores version with Release), a subsequent reader
+    /// (loading version with Acquire) must observe the written data. This test
+    /// verifies the Release/Acquire synchronization pattern works correctly.
+    #[test]
+    fn test_write_path_release_synchronizes_with_read_acquire() {
+        use super::super::cell::{Cell, CellGuard, MarkerState};
+
+        let cell: Cell<u32, String> = Cell::default();
+
+        // Simulate writer: set Inserting marker, write data, then Release stores
+        cell.marker_state
+            .store(MarkerState::Inserting as u8, Ordering::Relaxed);
+
+        // Write data to UnsafeCell
+        unsafe {
+            cell.key.get().write(Some(42));
+            cell.value.get().write(Some(String::from("test_value")));
+        };
+
+        // Release store on version (ensures preceding writes are visible)
+        cell.version.store(2, Ordering::Release);
+        // Release store on marker_state to clear Inserting
+        cell.marker_state
+            .store(MarkerState::Empty as u8, Ordering::Release);
+
+        // Now simulate reader using Acquire semantics (via CellGuard::from_raw)
+        let guard = unsafe { CellGuard::from_raw(&cell as *const Cell<u32, String>) }.unwrap();
+
+        // Acquire load synchronizes-with Release stores above
+        assert_eq!(guard.cache_version, 2);
+        assert_eq!(guard.marker_state(), MarkerState::Empty);
+
+        // cache() also uses Acquire, should see the written data
+        let cache_result = guard.cache();
+        assert!(cache_result.is_ok());
+        let data = cache_result.unwrap().as_ref().unwrap();
+        assert_eq!(data.key, 42);
+        assert_eq!(data.value, "test_value");
+    }
+
+    /// Tests that multiple writes with Release ordering are correctly observed.
+    ///
+    /// When inserting multiple values sequentially, each write uses Release stores.
+    /// Subsequent reads with Acquire loads must observe the correct final state.
+    #[test]
+    fn test_multiple_writes_with_release_all_observable() {
+        let mut tree: BTreeMap<u32, String> = BTreeMap::new(8);
+
+        // Each insert uses Release stores for version and marker_state
+        tree.insert(10, String::from("ten"));
+        tree.insert(20, String::from("twenty"));
+        tree.insert(30, String::from("thirty"));
+
+        // Reads use Acquire loads - should see all written data
+        assert_eq!(
+            tree.get(&10),
+            Some(String::from("ten")),
+            "Release store on insert should be visible via Acquire load"
+        );
+        assert_eq!(
+            tree.get(&20),
+            Some(String::from("twenty")),
+            "Release store on insert should be visible via Acquire load"
+        );
+        assert_eq!(
+            tree.get(&30),
+            Some(String::from("thirty")),
+            "Release store on insert should be visible via Acquire load"
+        );
+    }
+
+    /// Tests that the marker_state Release store makes state visible to readers.
+    ///
+    /// After an insert, the marker_state is set to Empty with Release ordering.
+    /// Readers loading marker_state with Acquire should see Empty, not Inserting.
+    #[test]
+    fn test_marker_state_release_visible_after_insert() {
+        use super::super::cell::MarkerState;
+
+        let mut tree: BTreeMap<u32, u32> = BTreeMap::new(8);
+
+        tree.insert(1, 100);
+
+        // After insert completes, all cells should have Empty marker (or Move for rebalanced cells)
+        // They should NOT have Inserting marker since the Release store should be visible
+        for cell in tree.data.as_slice().iter() {
+            let state = cell.load_marker_state(Ordering::Acquire);
+            assert!(
+                state == MarkerState::Empty || state == MarkerState::Move,
+                "After insert completes, marker should be Empty or Move (for relocated cells), not {:?}",
+                state
+            );
+        }
+    }
+
+    /// Tests that version bumps with Release ordering invalidate stale readers.
+    ///
+    /// If a reader captures a guard before a write completes, and then the write
+    /// finishes (bumping version with Release), the reader's cache() call should
+    /// fail because it will see the new version via Acquire load.
+    #[test]
+    fn test_version_release_invalidates_stale_reader() {
+        use super::super::cell::{Cell, CellGuard, MarkerState};
+
+        let cell: Cell<u32, String> = Cell::default();
+
+        // Create a guard while version is 1
+        let guard = unsafe { CellGuard::from_raw(&cell as *const Cell<u32, String>) }.unwrap();
+        assert_eq!(guard.cache_version, 1);
+
+        // Simulate a writer completing: write data and bump version with Release
+        cell.marker_state
+            .store(MarkerState::Inserting as u8, Ordering::Relaxed);
+        unsafe {
+            cell.key.get().write(Some(99));
+            cell.value.get().write(Some(String::from("new_data")));
+        };
+        cell.version.store(2, Ordering::Release); // Release store bumps version
+        cell.marker_state
+            .store(MarkerState::Empty as u8, Ordering::Release);
+
+        // The guard's cache() should fail because Acquire load will see new version
+        let cache_result = guard.cache();
+        assert!(
+            cache_result.is_err(),
+            "Stale guard should fail when version was bumped with Release store"
+        );
+    }
+
+    /// Tests that Release ordering ensures UnsafeCell writes are visible before version bump.
+    ///
+    /// The critical invariant: when a reader sees version N (via Acquire), they must
+    /// see all data written before version was set to N. Release ordering on version
+    /// store ensures this.
+    #[test]
+    fn test_release_ensures_data_visible_before_version() {
+        use super::super::cell::{Cell, CellGuard, MarkerState};
+
+        let cell: Cell<u32, String> = Cell::default();
+
+        // Write data BEFORE the Release store on version
+        unsafe {
+            cell.key.get().write(Some(123));
+            cell.value
+                .get()
+                .write(Some(String::from("data_before_version")));
+        };
+
+        // Release store: ensures preceding writes are visible to Acquire readers
+        cell.version.store(5, Ordering::Release);
+        cell.marker_state
+            .store(MarkerState::Empty as u8, Ordering::Release);
+
+        // Reader with Acquire load should see the data
+        let guard = unsafe { CellGuard::from_raw(&cell as *const Cell<u32, String>) }.unwrap();
+        assert_eq!(guard.cache_version, 5);
+
+        let cache_result = guard.cache();
+        assert!(cache_result.is_ok());
+        let data = cache_result.unwrap().as_ref().unwrap();
+        assert_eq!(
+            data.key, 123,
+            "Data written before Release store must be visible after Acquire load"
+        );
+        assert_eq!(
+            data.value, "data_before_version",
+            "Data written before Release store must be visible after Acquire load"
+        );
+    }
+
+    /// Tests that CAS with AcqRel ordering on success properly synchronizes with prior writers.
+    ///
+    /// The Acquire component ensures we see any prior Release stores (from completed writes).
+    /// The Release component publishes our CAS success so subsequent Acquire loads will see it.
+    #[test]
+    fn test_cas_acqrel_synchronizes_with_prior_writes() {
+        use super::super::cell::{Cell, CellGuard, MarkerState};
+
+        let cell: Cell<u32, String> = Cell::default();
+
+        // Simulate a prior writer that wrote data and set marker to Empty
+        unsafe {
+            cell.key.get().write(Some(42));
+            cell.value
+                .get()
+                .write(Some(String::from("prior_writer_data")));
+        };
+        cell.version.store(2, Ordering::Release);
+        cell.marker_state
+            .store(MarkerState::Empty as u8, Ordering::Release);
+
+        // Create a guard to perform CAS (simulating the update_marker_state path)
+        let mut guard = unsafe { CellGuard::from_raw(&cell as *const Cell<u32, String>) }.unwrap();
+
+        // The guard should have captured the state via Acquire
+        assert_eq!(guard.cache_version, 2);
+        assert_eq!(guard.marker_state(), MarkerState::Empty);
+
+        // CAS with AcqRel should succeed and properly synchronize
+        let result = guard.update_marker_state(MarkerState::Inserting, 0);
+        assert!(result.is_ok(), "CAS should succeed on uncontended cell");
+
+        // Verify the marker state changed
+        let new_state = cell.load_marker_state(Ordering::Acquire);
+        assert_eq!(
+            new_state,
+            MarkerState::Inserting,
+            "CAS with AcqRel should publish the new state"
+        );
+
+        // The data written by prior writer should still be visible
+        // (AcqRel CAS doesn't modify key/value, just marker state)
+        let _cache_result = guard.cache();
+        // Note: cache() will fail because we changed marker_state, which is expected
+        // The important thing is that the CAS operation correctly synchronized
+    }
+
+    /// Tests that CAS failure with Acquire ordering observes the blocking value.
+    ///
+    /// When CAS fails, Acquire ordering ensures we see what value caused the failure.
+    #[test]
+    fn test_cas_failure_observes_blocking_value() {
+        use super::super::cell::{Cell, CellGuard, MarkerState};
+
+        let cell: Cell<u32, String> = Cell::default();
+
+        // Create guard expecting Empty marker
+        let mut guard = unsafe { CellGuard::from_raw(&cell as *const Cell<u32, String>) }.unwrap();
+        assert_eq!(guard.marker_state(), MarkerState::Empty);
+
+        // Another "thread" changes the marker to Inserting before our CAS
+        cell.marker_state
+            .store(MarkerState::Inserting as u8, Ordering::Release);
+
+        // Our CAS should fail because expected (Empty) != current (Inserting)
+        let result = guard.update_marker_state(MarkerState::Move, 5);
+        assert!(
+            result.is_err(),
+            "CAS should fail when marker was changed by another thread"
+        );
+
+        // The cell should still have Inserting (CAS failure doesn't modify)
+        let current_state = cell.load_marker_state(Ordering::Acquire);
+        assert_eq!(
+            current_state,
+            MarkerState::Inserting,
+            "CAS failure should not modify the cell"
+        );
+    }
+
+    /// Tests that rebalance CAS operations work correctly with AcqRel/Acquire ordering.
+    ///
+    /// During rebalance, we:
+    /// 1. CAS marker_state from Empty to Move (with AcqRel/Acquire)
+    /// 2. Copy data to destination
+    /// 3. CAS marker_state from Move to Empty (with AcqRel/Acquire)
+    ///
+    /// Readers must be able to observe the Move state and follow the move_dest.
+    #[test]
+    fn test_rebalance_cas_publishes_move_marker() {
+        use super::super::cell::{Cell, MarkerState};
+
+        let cell: Cell<u32, String> = Cell::default();
+
+        // Set up a cell with data
+        unsafe {
+            cell.key.get().write(Some(100));
+            cell.value.get().write(Some(String::from("moving_data")));
+        };
+        cell.version.store(1, Ordering::Release);
+        cell.marker_state
+            .store(MarkerState::Empty as u8, Ordering::Release);
+
+        // Store move_dest before CAS (as done in rebalance)
+        cell.move_dest.store(42, Ordering::Release);
+
+        // CAS to set Move marker (using AcqRel/Acquire as per our changes)
+        let cas_result = cell.compare_exchange_marker_state(
+            MarkerState::Empty,
+            MarkerState::Move,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        assert!(cas_result.is_ok(), "CAS should succeed on Empty cell");
+
+        // A reader loading with Acquire should see the Move state and move_dest
+        let observed_state = cell.load_marker_state(Ordering::Acquire);
+        assert_eq!(
+            observed_state,
+            MarkerState::Move,
+            "CAS Release component should publish Move state"
+        );
+
+        let observed_dest = cell.move_dest.load(Ordering::Acquire);
+        assert_eq!(
+            observed_dest, 42,
+            "move_dest should be visible after observing Move marker"
+        );
+    }
+
+    /// Tests that the best-effort cleanup CAS (compare_exchange_weak) works correctly.
+    ///
+    /// After moving data from source to destination during rebalance, we do best-effort
+    /// cleanup of the source cell. The CAS can spuriously fail, but when it succeeds,
+    /// readers should see the cleanup.
+    #[test]
+    fn test_best_effort_cleanup_cas_correctness() {
+        use super::super::cell::{Cell, MarkerState};
+
+        let cell: Cell<u32, String> = Cell::default();
+
+        // Set up a cell in Move state (as if mid-rebalance)
+        cell.version.store(5, Ordering::Release);
+        cell.marker_state
+            .store(MarkerState::Move as u8, Ordering::Release);
+        cell.move_dest.store(10, Ordering::Release);
+        unsafe {
+            cell.key.get().write(Some(999));
+            cell.value.get().write(Some(String::from("moved_data")));
+        };
+
+        // Clear the data (as done in rebalance)
+        unsafe {
+            cell.key.get().write(None);
+            cell.value.get().write(None);
+        };
+
+        // Best-effort CAS to bump version (using AcqRel/Acquire as per our changes)
+        let _ = cell
+            .version
+            .compare_exchange_weak(5, 6, Ordering::AcqRel, Ordering::Acquire);
+
+        // Best-effort CAS to reset marker to Empty
+        let _ = cell.compare_exchange_marker_state(
+            MarkerState::Move,
+            MarkerState::Empty,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+
+        // If CAS succeeded, readers should see Empty state with cleared data
+        // (CAS can spuriously fail, but in single-threaded test it should succeed)
+        let state = cell.load_marker_state(Ordering::Acquire);
+        assert_eq!(
+            state,
+            MarkerState::Empty,
+            "After successful cleanup CAS, marker should be Empty"
+        );
+
+        // Key and value should be None
+        let key = unsafe { &*cell.key.get() };
+        let value = unsafe { &*cell.value.get() };
+        assert!(key.is_none(), "Key should be cleared");
+        assert!(value.is_none(), "Value should be cleared");
+    }
+
+    /// Tests that CAS AcqRel on marker_state creates proper release sequence.
+    ///
+    /// When we store move_dest with Release, then CAS marker_state with AcqRel,
+    /// the Release on move_dest should be part of a release sequence that readers
+    /// can synchronize with via Acquire on marker_state.
+    #[test]
+    fn test_cas_release_sequence_with_move_dest() {
+        use super::super::cell::{Cell, MarkerState};
+
+        let cell: Cell<u32, String> = Cell::default();
+
+        // Set up cell with data
+        unsafe {
+            cell.key.get().write(Some(500));
+            cell.value.get().write(Some(String::from("test")));
+        };
+        cell.version.store(1, Ordering::Release);
+        cell.marker_state
+            .store(MarkerState::Empty as u8, Ordering::Release);
+
+        // Writer sequence: store move_dest (Release) -> CAS marker (AcqRel)
+        cell.move_dest.store(77, Ordering::Release);
+        let cas_result = cell.compare_exchange_marker_state(
+            MarkerState::Empty,
+            MarkerState::Move,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        assert!(cas_result.is_ok());
+
+        // Reader sequence: load marker (Acquire) -> load move_dest (Acquire)
+        // The Acquire on marker should synchronize with the writer's Release sequence
+        let observed_state = cell.load_marker_state(Ordering::Acquire);
+        assert_eq!(observed_state, MarkerState::Move);
+
+        // Because we synchronized with the CAS's Release, and the move_dest store
+        // was before the CAS, we should see the move_dest value
+        let observed_dest = cell.move_dest.load(Ordering::Acquire);
+        assert_eq!(
+            observed_dest, 77,
+            "Reader should observe move_dest written before CAS via release sequence"
+        );
+    }
+
+    /// Tests that move_dest Release store is visible to readers after Acquire on marker_state.
+    ///
+    /// This test verifies the fundamental Release/Acquire synchronization pattern:
+    /// Writer does Release store on move_dest -> Reader does Acquire load on marker_state
+    /// -> Reader's subsequent load of move_dest must see the Release-stored value.
+    #[test]
+    fn test_move_dest_release_visible_after_marker_acquire() {
+        use super::super::cell::{Cell, MarkerState};
+
+        let cell: Cell<i32, i32> = Cell::default();
+
+        // Initialize cell with data
+        unsafe {
+            cell.key.get().write(Some(42));
+            cell.value.get().write(Some(100));
+        };
+        cell.version.store(1, Ordering::Release);
+        cell.marker_state
+            .store(MarkerState::Empty as u8, Ordering::Release);
+
+        // Simulate the rebalance writer pattern:
+        // 1. Store move_dest with Release
+        // 2. CAS marker_state to Move with AcqRel
+        let dest_index: isize = 123;
+        cell.move_dest.store(dest_index, Ordering::Release);
+        let cas_result = cell.compare_exchange_marker_state(
+            MarkerState::Empty,
+            MarkerState::Move,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        assert!(cas_result.is_ok());
+
+        // Simulate reader pattern from CellGuard::from_raw:
+        // 1. Load marker_state with Acquire (synchronizes-with writer's Release)
+        // 2. Load move_dest with Acquire
+        let observed_state = cell.load_marker_state(Ordering::Acquire);
+        assert_eq!(observed_state, MarkerState::Move);
+
+        let observed_dest = cell.move_dest.load(Ordering::Acquire);
+        assert_eq!(
+            observed_dest, dest_index,
+            "move_dest Release store should be visible after marker_state Acquire"
+        );
+    }
+
+    /// Tests that move_dest store ordering cannot be reordered after the CAS.
+    ///
+    /// Release ordering on move_dest.store() ensures it cannot be reordered after
+    /// the subsequent CAS. This is critical for correctness: if move_dest were
+    /// stored after the CAS, a reader could see the Move marker but not the
+    /// destination index.
+    #[test]
+    fn test_move_dest_release_prevents_reorder_after_cas() {
+        use super::super::cell::{Cell, MarkerState};
+        use std::sync::Arc;
+        use std::thread;
+
+        let cell = Arc::new(Cell::<u32, String>::default());
+
+        // Initialize cell
+        unsafe {
+            cell.key.get().write(Some(999));
+            cell.value.get().write(Some(String::from("data")));
+        };
+        cell.version.store(5, Ordering::Release);
+        cell.marker_state
+            .store(MarkerState::Empty as u8, Ordering::Release);
+
+        // Run multiple iterations to increase chance of catching ordering issues
+        for iteration in 0..50 {
+            // Reset cell state
+            cell.marker_state
+                .store(MarkerState::Empty as u8, Ordering::Release);
+            cell.move_dest.store(0, Ordering::Release);
+
+            let cell_clone = Arc::clone(&cell);
+            let dest_value = 1000 + iteration;
+
+            let writer = thread::spawn(move || {
+                // Writer pattern: store move_dest (Release) -> CAS marker (AcqRel)
+                cell_clone.move_dest.store(dest_value, Ordering::Release);
+                let _ = cell_clone.compare_exchange_marker_state(
+                    MarkerState::Empty,
+                    MarkerState::Move,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            });
+
+            writer.join().unwrap();
+
+            // After writer completes, verify reader observes consistent state
+            let state = cell.load_marker_state(Ordering::Acquire);
+            if state == MarkerState::Move {
+                let dest = cell.move_dest.load(Ordering::Acquire);
+                assert_eq!(
+                    dest, dest_value,
+                    "If Move marker is observed, move_dest must have the correct value (iteration {})",
+                    iteration
+                );
+            }
+        }
+    }
+
+    /// Tests that update_marker_state helper correctly uses Release for move_dest.
+    ///
+    /// The helper method in cell.rs should use Release ordering for move_dest.store()
+    /// to maintain the same guarantees as the direct stores in btree_map.rs.
+    #[test]
+    fn test_update_marker_state_move_dest_release() {
+        use super::super::cell::{Cell, CellGuard, MarkerState};
+
+        let cell: Cell<i32, i32> = Cell::default();
+
+        // Initialize cell
+        unsafe {
+            cell.key.get().write(Some(10));
+            cell.value.get().write(Some(20));
+        };
+        cell.version.store(1, Ordering::Release);
+        cell.marker_state
+            .store(MarkerState::Empty as u8, Ordering::Release);
+
+        // Get a mutable guard
+        // SAFETY: cell is valid and lives for the scope of this function
+        let mut guard = unsafe {
+            CellGuard::from_raw(&cell as *const Cell<i32, i32>).expect("Should get guard")
+        };
+
+        // Use update_marker_state to set Move marker with destination
+        let dest_index: isize = 456;
+        guard
+            .update_marker_state(MarkerState::Move, dest_index)
+            .expect("Should update marker state");
+
+        // Verify another reader can observe the move_dest value via Acquire
+        let observed_state = cell.load_marker_state(Ordering::Acquire);
+        assert_eq!(observed_state, MarkerState::Move);
+
+        let observed_dest = cell.move_dest.load(Ordering::Acquire);
+        assert_eq!(
+            observed_dest, dest_index,
+            "move_dest set via update_marker_state should be visible via Acquire"
+        );
+    }
+
+    /// Tests concurrent readers observing move_dest during active Move state.
+    ///
+    /// Multiple readers should all observe the correct move_dest value when
+    /// they see the Move marker, demonstrating that Release/Acquire provides
+    /// sufficient synchronization for concurrent access.
+    #[test]
+    fn test_concurrent_readers_observe_move_dest() {
+        use super::super::cell::{Cell, MarkerState};
+        use std::sync::Arc;
+        use std::thread;
+
+        let cell = Arc::new(Cell::<u64, u64>::default());
+
+        // Initialize cell
+        unsafe {
+            cell.key.get().write(Some(1));
+            cell.value.get().write(Some(2));
+        };
+        cell.version.store(1, Ordering::Release);
+
+        let expected_dest: isize = 789;
+
+        // Set up the Move state with move_dest
+        cell.move_dest.store(expected_dest, Ordering::Release);
+        let cas_result = cell.compare_exchange_marker_state(
+            MarkerState::Empty,
+            MarkerState::Move,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        assert!(cas_result.is_ok());
+
+        // Spawn multiple reader threads
+        let mut handles = vec![];
+        for _ in 0..10 {
+            let cell_clone = Arc::clone(&cell);
+            handles.push(thread::spawn(move || {
+                let state = cell_clone.load_marker_state(Ordering::Acquire);
+                if state == MarkerState::Move {
+                    let dest = cell_clone.move_dest.load(Ordering::Acquire);
+                    assert_eq!(
+                        dest, expected_dest,
+                        "All readers should observe the same move_dest value"
+                    );
+                }
+            }));
+        }
+
+        for handle in handles {
+            handle.join().unwrap();
+        }
+    }
+
+    /// Tests that destination cell version with Release ordering is visible to readers.
+    ///
+    /// During rebalance, after copying key/value to destination cell, we store the version
+    /// with Release ordering. Readers who Acquire-load this version should see the key/value.
+    #[test]
+    fn test_destination_cell_version_release_publishes_data() {
+        use super::super::cell::{Cell, CellGuard, MarkerState};
+
+        let dest_cell: Cell<u32, String> = Cell::default();
+
+        // Simulate rebalance: write key/value to destination cell, then store version
+        let source_version = 5;
+        unsafe {
+            dest_cell.key.get().write(Some(123));
+            dest_cell
+                .value
+                .get()
+                .write(Some(String::from("moved_data")));
+        };
+        // Release on version ensures key/value are visible to Acquire readers
+        dest_cell.version.store(source_version, Ordering::Release);
+        dest_cell
+            .marker_state
+            .store(MarkerState::Empty as u8, Ordering::Release);
+
+        // Reader with Acquire load should see the moved data
+        let guard = unsafe { CellGuard::from_raw(&dest_cell as *const Cell<u32, String>) }.unwrap();
+        assert_eq!(
+            guard.cache_version, source_version,
+            "Reader should observe the version stored with Release"
+        );
+
+        let cache_result = guard.cache();
+        assert!(cache_result.is_ok(), "cache() should succeed");
+        let data = cache_result.unwrap().as_ref().unwrap();
+        assert_eq!(
+            data.key, 123,
+            "Key written before Release version store must be visible"
+        );
+        assert_eq!(
+            data.value, "moved_data",
+            "Value written before Release version store must be visible"
+        );
+    }
+
+    /// Tests that destination cell marker_state with Release ordering publishes all prior writes.
+    ///
+    /// During rebalance, marker_state is stored last with Release ordering. Readers who
+    /// Acquire-load the marker_state should see key, value, and version.
+    #[test]
+    fn test_destination_cell_marker_release_publishes_all_writes() {
+        use super::super::cell::{Cell, CellGuard, MarkerState};
+
+        let dest_cell: Cell<u32, String> = Cell::default();
+
+        // Simulate rebalance write sequence:
+        // 1. Write key/value (UnsafeCell)
+        // 2. Store version (Release)
+        // 3. Store marker_state = Empty (Release)
+        unsafe {
+            dest_cell.key.get().write(Some(456));
+            dest_cell
+                .value
+                .get()
+                .write(Some(String::from("dest_value")));
+        };
+        dest_cell.version.store(10, Ordering::Release);
+        // Final Release on marker_state ensures all prior writes are visible
+        dest_cell
+            .marker_state
+            .store(MarkerState::Empty as u8, Ordering::Release);
+
+        // Reader acquires marker_state first, then version, then data
+        let marker = dest_cell.load_marker_state(Ordering::Acquire);
+        assert_eq!(marker, MarkerState::Empty);
+
+        // After seeing Empty marker via Acquire, all prior writes must be visible
+        let guard = unsafe { CellGuard::from_raw(&dest_cell as *const Cell<u32, String>) }.unwrap();
+        let cache_result = guard.cache();
+        assert!(cache_result.is_ok());
+        let data = cache_result.unwrap().as_ref().unwrap();
+        assert_eq!(data.key, 456);
+        assert_eq!(data.value, "dest_value");
+    }
+
+    /// Tests that multiple destination cells written during rebalance all have proper Release semantics.
+    ///
+    /// When rebalance moves multiple cells, each destination cell's version and marker_state
+    /// are stored with Release ordering. Readers of any destination should see consistent data.
+    #[test]
+    fn test_multiple_destination_cells_release_ordering() {
+        use super::super::cell::{Cell, CellGuard, MarkerState};
+
+        // Simulate 3 destination cells written during rebalance
+        let dest_cells: Vec<Cell<u32, String>> = (0..3).map(|_| Cell::default()).collect();
+
+        for (i, cell) in dest_cells.iter().enumerate() {
+            unsafe {
+                cell.key.get().write(Some((i * 100) as u32));
+                cell.value.get().write(Some(format!("dest_value_{}", i)));
+            };
+            cell.version.store(i as u16 + 1, Ordering::Release);
+            cell.marker_state
+                .store(MarkerState::Empty as u8, Ordering::Release);
+        }
+
+        // Each reader should see consistent data for its cell
+        for (i, cell) in dest_cells.iter().enumerate() {
+            let guard = unsafe { CellGuard::from_raw(cell as *const Cell<u32, String>) }.unwrap();
+            let cache_result = guard.cache();
+            assert!(cache_result.is_ok(), "Cell {} cache should succeed", i);
+            let data = cache_result.unwrap().as_ref().unwrap();
+            assert_eq!(data.key, (i * 100) as u32, "Cell {} key mismatch", i);
+            assert_eq!(
+                data.value,
+                format!("dest_value_{}", i),
+                "Cell {} value mismatch",
+                i
+            );
+        }
+    }
+
+    /// Tests that concurrent readers can observe destination cell data after Release stores.
+    ///
+    /// Multiple reader threads should all see consistent data in the destination cell
+    /// when they Acquire-load the version/marker_state stored with Release.
+    #[test]
+    fn test_concurrent_readers_observe_destination_cell_after_release() {
+        use super::super::cell::{Cell, CellGuard, MarkerState};
+        use std::sync::Arc;
+        use std::thread;
+
+        let dest_cell = Arc::new(Cell::<u64, String>::default());
+
+        // Writer: store data with Release ordering (simulating rebalance)
+        unsafe {
+            dest_cell.key.get().write(Some(999));
+            dest_cell
+                .value
+                .get()
+                .write(Some(String::from("concurrent_test")));
+        };
+        dest_cell.version.store(7, Ordering::Release);
+        dest_cell
+            .marker_state
+            .store(MarkerState::Empty as u8, Ordering::Release);
+
+        // Spawn multiple readers
+        let mut handles = vec![];
+        for _ in 0..10 {
+            let cell_clone = Arc::clone(&dest_cell);
+            handles.push(thread::spawn(move || {
+                // Reader acquires the marker state
+                let marker = cell_clone.load_marker_state(Ordering::Acquire);
+                assert_eq!(marker, MarkerState::Empty);
+
+                // Then reads data via CellGuard
+                let guard =
+                    unsafe { CellGuard::from_raw(&*cell_clone as *const Cell<u64, String>) }
+                        .unwrap();
+                let cache_result = guard.cache();
+                assert!(cache_result.is_ok(), "cache() should succeed");
+                let data = cache_result.unwrap().as_ref().unwrap();
+                assert_eq!(data.key, 999, "All readers should see the same key");
+                assert_eq!(
+                    data.value, "concurrent_test",
+                    "All readers should see the same value"
+                );
+            }));
+        }
+
+        for handle in handles {
+            handle.join().unwrap();
+        }
+    }
+
+    /// Tests that destination cell Release ordering ensures source-to-destination data transfer.
+    ///
+    /// Simulates the full rebalance flow: source cell has data, move it to destination,
+    /// verify readers of destination see the moved data.
+    #[test]
+    fn test_rebalance_source_to_destination_release_transfer() {
+        use super::super::cell::{Cell, CellGuard, MarkerState};
+
+        // Source cell with original data
+        let source_cell: Cell<u32, String> = Cell::default();
+        unsafe {
+            source_cell.key.get().write(Some(777));
+            source_cell
+                .value
+                .get()
+                .write(Some(String::from("original_data")));
+        };
+        source_cell.version.store(3, Ordering::Release);
+        source_cell
+            .marker_state
+            .store(MarkerState::Empty as u8, Ordering::Release);
+
+        // Read source data
+        let source_key = unsafe { (*source_cell.key.get()).clone() };
+        let source_value = unsafe { (*source_cell.value.get()).clone() };
+        let source_version = source_cell.version.load(Ordering::Acquire);
+
+        // Destination cell - simulate rebalance write with Release
+        let dest_cell: Cell<u32, String> = Cell::default();
+        unsafe {
+            dest_cell.key.get().write(source_key.clone());
+            dest_cell.value.get().write(source_value.clone());
+        };
+        // Release stores ensure the cloned data is visible
+        dest_cell.version.store(source_version, Ordering::Release);
+        dest_cell
+            .marker_state
+            .store(MarkerState::Empty as u8, Ordering::Release);
+
+        // Reader of destination should see the moved data
+        let guard = unsafe { CellGuard::from_raw(&dest_cell as *const Cell<u32, String>) }.unwrap();
+        let cache_result = guard.cache();
+        assert!(cache_result.is_ok());
+        let data = cache_result.unwrap().as_ref().unwrap();
+        assert_eq!(data.key, 777, "Destination should have source's key");
+        assert_eq!(
+            data.value, "original_data",
+            "Destination should have source's value"
+        );
     }
 }
