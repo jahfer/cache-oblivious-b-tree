@@ -557,9 +557,10 @@ impl<'a, K: Clone, V: Clone> CellGuard<'a, K, V> {
         let is_filled = (*cell.key.get()).is_some();
 
         if is_filled {
-            // Acquire ordering synchronizes with writers' Release stores
-            let version = cell.version.load(AtomicOrdering::Acquire);
-            let marker_state = cell.load_marker_state(AtomicOrdering::Acquire);
+            // Relaxed is sufficient here — compare_key()/clone_value() will do
+            // their own Acquire load for validation.
+            let version = cell.version.load(AtomicOrdering::Relaxed);
+            let marker_state = cell.load_marker_state(AtomicOrdering::Relaxed);
             let move_dest = if marker_state == MarkerState::Move {
                 cell.move_dest.load(AtomicOrdering::Acquire)
             } else {
