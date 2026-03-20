@@ -1,4 +1,3 @@
-use std::cell::OnceCell;
 use std::cell::UnsafeCell;
 use std::cmp::{Ord, Ordering};
 use std::error::Error;
@@ -308,7 +307,6 @@ pub struct CellGuard<'a, K: 'a + Clone, V: 'a + Clone> {
     pub inner: &'a Cell<K, V>,
     pub cache_version: u16,
     pub is_filled: bool,
-    cache_data: OnceCell<Option<CellData<K, V>>>,
     cache_marker_state: MarkerState,
     cache_move_dest: isize,
     _phantom: PhantomData<&'a Cell<K, V>>,
@@ -330,31 +328,16 @@ impl<K: Clone, V: Clone> CellGuard<'_, K, V> {
         self.cache_move_dest
     }
 
-    /// Retrieves and caches the cell's data with version validation.
+    /// Loads the cell's data with version validation.
     ///
-    /// On first access, this method loads the cell's key, value, and marker,
-    /// validating that the version hasn't changed since the guard was created.
-    /// Subsequent calls return the cached data without re-validation.
+    /// Returns owned data directly — no caching. Each call re-reads and clones.
     ///
     /// # Errors
     ///
     /// Returns [`CellReadError`] if the cell's version changed since the guard
     /// was created, indicating concurrent modification.
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// if let Ok(Some(data)) = guard.cache() {
-    ///     println!("Key: {:?}, Value: {:?}", data.key, data.value);
-    /// }
-    /// ```
     #[must_use = "this returns a Result that should be checked for errors"]
-    pub fn cache(&self) -> Result<&Option<CellData<K, V>>, CellReadError> {
-        // Manual implementation of get_or_try_init for stable Rust
-        if let Some(cached) = self.cache_data.get() {
-            return Ok(cached);
-        }
-
+    pub fn cache(&self) -> Result<Option<CellData<K, V>>, CellReadError> {
         // Acquire ordering synchronizes with writers' Release stores on version.
         // This ensures that if a writer has completed (version changed), we'll see their data.
         let version = self.inner.version.load(AtomicOrdering::Acquire);
@@ -389,9 +372,7 @@ impl<K: Clone, V: Clone> CellGuard<'_, K, V> {
             None
         };
 
-        // set() will fail if already set (race condition), but get() will return the value
-        let _ = self.cache_data.set(result);
-        Ok(self.cache_data.get().unwrap())
+        Ok(result)
     }
 
     /// Atomically updates the cell's marker state using compare-and-swap.
@@ -545,7 +526,6 @@ impl<'a, K: Clone, V: Clone> CellGuard<'a, K, V> {
             cache_version: version,
             cache_marker_state: marker_state,
             cache_move_dest: move_dest,
-            cache_data: OnceCell::new(),
             _phantom: PhantomData,
         })
     }
@@ -769,7 +749,7 @@ mod tests {
         // cache() should succeed because version hasn't changed
         let cache_result = guard.cache();
         assert!(cache_result.is_ok());
-        let data = cache_result.unwrap().as_ref().unwrap();
+        let data = cache_result.unwrap().unwrap();
         assert_eq!(data.key, 42);
         assert_eq!(data.value, "test");
     }
@@ -868,7 +848,7 @@ mod tests {
     /// Tests that cache() can be called multiple times without re-validation.
     /// After the first successful cache(), subsequent calls return cached data.
     #[test]
-    fn test_cache_returns_cached_data_on_subsequent_calls() {
+    fn test_cache_returns_data_with_version_validation() {
         let cell: Cell<u32, String> = Cell::default();
 
         // Set up cell with data
@@ -886,16 +866,14 @@ mod tests {
         // Change version (simulating concurrent modification)
         cell.version.store(99, AtomicOrdering::Release);
 
-        // Second cache() call should return the same cached data
-        // (not re-validate against the changed version)
+        // Second cache() call should fail due to version mismatch
+        // (no longer cached — each call re-validates)
         let second_result = guard.cache();
-        assert!(second_result.is_ok());
+        assert!(second_result.is_err());
 
-        // Both should return the same cached data
-        let first_data = first_result.unwrap().as_ref().unwrap();
-        let second_data = second_result.unwrap().as_ref().unwrap();
-        assert_eq!(first_data.key, second_data.key);
-        assert_eq!(first_data.value, second_data.value);
+        let first_data = first_result.unwrap().unwrap();
+        assert_eq!(first_data.key, 42);
+        assert_eq!(first_data.value, "cached");
     }
 
     /// Tests that from_raw only checks is_some() and defers cloning to cache().
@@ -924,7 +902,7 @@ mod tests {
         // The actual cloning only happens when we call cache()
         let cache_result = guard.cache();
         assert!(cache_result.is_ok());
-        let data = cache_result.unwrap().as_ref().unwrap();
+        let data = cache_result.unwrap().unwrap();
         assert_eq!(data.key, large_key);
         assert_eq!(data.value, large_value);
     }

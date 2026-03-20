@@ -109,7 +109,7 @@ where
                 }
 
                 // Non-empty cell
-                let cache = cell_guard.cache().unwrap().clone().unwrap();
+                let cache = cell_guard.cache().unwrap().unwrap();
 
                 if Key::Value(&cache.key) < Key::Value(&key) {
                     // This cell's key < our key, remember it as potential predecessor.
@@ -680,7 +680,7 @@ where
 
                 for cell_guard in iter {
                     if !cell_guard.is_empty() {
-                        let cache = cell_guard.cache().unwrap().clone().unwrap();
+                        let cache = cell_guard.cache().unwrap().unwrap();
 
                         // Check for Move marker - if the cell's data was moved during rebalance,
                         // follow the dest_index to read from the destination cell.
@@ -3556,7 +3556,7 @@ mod tests {
         // cache() also uses Acquire, should see the written data
         let cache_result = guard.cache();
         assert!(cache_result.is_ok());
-        let data = cache_result.unwrap().as_ref().unwrap();
+        let data = cache_result.unwrap().unwrap();
         assert_eq!(data.key, 42);
         assert_eq!(data.value, "test_value");
     }
@@ -3680,7 +3680,7 @@ mod tests {
 
         let cache_result = guard.cache();
         assert!(cache_result.is_ok());
-        let data = cache_result.unwrap().as_ref().unwrap();
+        let data = cache_result.unwrap().unwrap();
         assert_eq!(
             data.key, 123,
             "Data written before Release store must be visible after Acquire load"
@@ -4155,7 +4155,7 @@ mod tests {
 
         let cache_result = guard.cache();
         assert!(cache_result.is_ok(), "cache() should succeed");
-        let data = cache_result.unwrap().as_ref().unwrap();
+        let data = cache_result.unwrap().unwrap();
         assert_eq!(
             data.key, 123,
             "Key written before Release version store must be visible"
@@ -4201,7 +4201,7 @@ mod tests {
         let guard = unsafe { CellGuard::from_raw(&dest_cell as *const Cell<u32, String>) }.unwrap();
         let cache_result = guard.cache();
         assert!(cache_result.is_ok());
-        let data = cache_result.unwrap().as_ref().unwrap();
+        let data = cache_result.unwrap().unwrap();
         assert_eq!(data.key, 456);
         assert_eq!(data.value, "dest_value");
     }
@@ -4232,7 +4232,7 @@ mod tests {
             let guard = unsafe { CellGuard::from_raw(cell as *const Cell<u32, String>) }.unwrap();
             let cache_result = guard.cache();
             assert!(cache_result.is_ok(), "Cell {} cache should succeed", i);
-            let data = cache_result.unwrap().as_ref().unwrap();
+            let data = cache_result.unwrap().unwrap();
             assert_eq!(data.key, (i * 100) as u32, "Cell {} key mismatch", i);
             assert_eq!(
                 data.value,
@@ -4283,7 +4283,7 @@ mod tests {
                         .unwrap();
                 let cache_result = guard.cache();
                 assert!(cache_result.is_ok(), "cache() should succeed");
-                let data = cache_result.unwrap().as_ref().unwrap();
+                let data = cache_result.unwrap().unwrap();
                 assert_eq!(data.key, 999, "All readers should see the same key");
                 assert_eq!(
                     data.value, "concurrent_test",
@@ -4340,7 +4340,7 @@ mod tests {
         let guard = unsafe { CellGuard::from_raw(&dest_cell as *const Cell<u32, String>) }.unwrap();
         let cache_result = guard.cache();
         assert!(cache_result.is_ok());
-        let data = cache_result.unwrap().as_ref().unwrap();
+        let data = cache_result.unwrap().unwrap();
         assert_eq!(data.key, 777, "Destination should have source's key");
         assert_eq!(
             data.value, "original_data",
