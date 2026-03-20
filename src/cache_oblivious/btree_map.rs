@@ -282,25 +282,31 @@ where
         if affected_blocks.is_empty() {
             if let Some(ptr) = inserted_cell_ptr {
                 if let Some(block_idx) = self.cell_ptr_to_block_index(ptr) {
-                    // Read the current min_key and compare with the inserted key
-                    let index = unsafe { self.index.read().unwrap_unchecked() };
-                    let current_min = index.compute_block_min_key(block_idx);
-                    let pos = match index.index_tree.leaf_index_to_position(block_idx) {
-                        Some(p) => p,
-                        None => return,
+                    // Seqlock-protected read to check if min_key changed
+                    let needs_update = 'check: loop {
+                        let v1 = self.index_seqlock.load(Ordering::Acquire);
+                        if v1 & 1 != 0 { std::hint::spin_loop(); continue; }
+                        let ix = unsafe { &*self.index_ptr };
+                        let current_min = ix.compute_block_min_key(block_idx);
+                        let pos = match ix.index_tree.leaf_index_to_position(block_idx) {
+                            Some(p) => p,
+                            None => break 'check false,
+                        };
+                        let result = match &ix.index_tree.nodes[pos] {
+                            Node::Leaf(existing_min, _) => *existing_min != current_min,
+                            _ => false,
+                        };
+                        let v2 = self.index_seqlock.load(Ordering::Acquire);
+                        if v1 == v2 { break 'check result; }
                     };
-                    let needs_update = match &index.index_tree.nodes[pos] {
-                        Node::Leaf(existing_min, _) => *existing_min != current_min,
-                        _ => false,
-                    };
-                    drop(index);
 
                     if needs_update {
-                        self.index_seqlock.fetch_add(1, Ordering::Release); // odd = writing
+                        self.index_seqlock.fetch_add(1, Ordering::Release);
                         let mut index = unsafe { self.index.write().unwrap_unchecked() };
                         let new_min_key = index.compute_block_min_key(block_idx);
                         index.update_leaf(block_idx, new_min_key);
-                        self.index_seqlock.fetch_add(1, Ordering::Release); // even = done
+                        drop(index);
+                        self.index_seqlock.fetch_add(1, Ordering::Release);
                     }
                 }
             }
