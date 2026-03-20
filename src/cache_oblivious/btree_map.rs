@@ -40,7 +40,15 @@ impl RebalanceResult {
 pub struct BTreeMap<K: Clone + Ord, V: Clone> {
     data: Arc<PackedMemoryArray<Cell<K, V>>>,
     index: Arc<RwLock<BlockIndex<K, V>>>,
+    /// Cached active_range end pointer to avoid Arc dereference on hot path
+    active_range_end: *const Cell<K, V>,
+    /// Cached active_range start pointer for Move handling
+    active_range_start: *const Cell<K, V>,
 }
+
+// SAFETY: Raw pointers point into the Arc'd PMA which is pinned and won't move
+unsafe impl<K: Clone + Ord + Send, V: Clone + Send> Send for BTreeMap<K, V> {}
+unsafe impl<K: Clone + Ord + Sync, V: Clone + Sync> Sync for BTreeMap<K, V> {}
 
 impl<K, V> BTreeMap<K, V>
 where
@@ -49,12 +57,14 @@ where
 {
     pub fn new(capacity: usize) -> BTreeMap<K, V> {
         let packed_cells = PackedMemoryArray::with_capacity(capacity);
+        let active_range_end = packed_cells.active_range.end;
+        let active_range_start = packed_cells.active_range.start;
         let data = Arc::new(packed_cells);
 
         let raw_index = Self::generate_index(Arc::clone(&data));
         let index = Arc::new(RwLock::new(raw_index));
 
-        BTreeMap { index, data }
+        BTreeMap { index, data, active_range_end, active_range_start }
     }
 
     pub fn get<Q>(&self, key: &Q) -> Option<V>
@@ -92,7 +102,7 @@ where
 
             // Raw-pointer scan: avoid CellGuard overhead for empty/non-matching cells
             let mut scan_ptr = block.cell_slice_ptr;
-            let scan_end = self.data.active_range.end;
+            let scan_end = self.active_range_end;
             let mut predecessor_ptr: Option<*const Cell<K, V>> = None;
             let mut first_empty_ptr: Option<*const Cell<K, V>> = None;
             let min_key_gt_key = min_key > Key::Value(&key);
@@ -303,7 +313,7 @@ where
 
             // Raw-pointer density scan — avoid CellGuard overhead
             let mut scan_ptr = cell_ptr_start;
-            let scan_end = self.data.active_range.end;
+            let scan_end = self.active_range_end;
 
             loop {
                 if scan_ptr > scan_end {
@@ -457,7 +467,7 @@ where
                 // if they encounter a cell that has been relocated during rebalance.
                 // SAFETY: Both pointers are within the same allocated PMA array,
                 // so offset_from is well-defined
-                let dest_index = unsafe { dest_ptr.offset_from(self.data.active_range.start) };
+                let dest_index = unsafe { dest_ptr.offset_from(self.active_range_start) };
 
                 // Store the destination index BEFORE setting the Move marker.
                 // This ensures readers who see the Move state will always find a valid
