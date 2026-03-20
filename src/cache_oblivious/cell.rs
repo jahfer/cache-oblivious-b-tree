@@ -291,7 +291,6 @@ impl<K: Debug + Clone, V: Debug + Clone> Debug for Cell<K, V> {
 pub struct CellData<K: Clone, V: Clone> {
     pub key: K,
     pub value: V,
-    pub marker: Marker,
 }
 
 /// A guard that provides safe access to a cell's data.
@@ -360,17 +359,9 @@ impl<K: Clone, V: Clone> CellGuard<'_, K, V> {
         let result = if let Some(k) = key {
             // SAFETY: Same reasoning as above for key - validated consistent state
             let value = unsafe { (*self.inner.value.get()).clone() };
-            // Reconstruct marker from cached state
-            let marker = match self.cache_marker_state {
-                MarkerState::Empty => Marker::Empty(self.cache_version),
-                MarkerState::Move => Marker::Move(self.cache_version, self.cache_move_dest),
-                MarkerState::Inserting => Marker::InsertCell(self.cache_version),
-                MarkerState::Deleting => Marker::DeleteCell(self.cache_version),
-            };
             Some(CellData {
                 key: k,
                 value: value.unwrap(),
-                marker,
             })
         } else {
             None
