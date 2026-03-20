@@ -555,11 +555,18 @@ impl<'a, K: Clone, V: Clone> CellGuard<'a, K, V> {
         // We only check is_some() here as a fast hint. Actual validation is deferred
         // to compare_key()/clone_value()/cache() which re-check version consistency.
         let is_filled = (*cell.key.get()).is_some();
-        let marker_state = cell.load_marker_state(AtomicOrdering::Acquire);
-        let move_dest = if marker_state == MarkerState::Move {
-            cell.move_dest.load(AtomicOrdering::Acquire)
+
+        // Only load marker_state for filled cells — empty cells don't need it
+        let (marker_state, move_dest) = if is_filled {
+            let ms = cell.load_marker_state(AtomicOrdering::Acquire);
+            let md = if ms == MarkerState::Move {
+                cell.move_dest.load(AtomicOrdering::Acquire)
+            } else {
+                0
+            };
+            (ms, md)
         } else {
-            0
+            (MarkerState::Empty, 0)
         };
 
         CellGuard {
@@ -797,6 +804,10 @@ mod tests {
     #[test]
     fn test_from_raw_captures_marker_state_with_acquire() {
         let cell: Cell<u32, String> = Cell::default();
+
+        // Set key (a cell being moved should have data)
+        unsafe { cell.key.get().write(Some(100)); }
+        unsafe { cell.value.get().write(Some(String::from("test"))); }
 
         // Set Move state with a destination (simulating a rebalance writer)
         cell.move_dest.store(42, AtomicOrdering::Release);

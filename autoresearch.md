@@ -57,4 +57,16 @@ across all operations.
 - PMA density invariants must be preserved
 
 ## What's Been Tried
-(Empty — baseline established)
+### Wins
+1. **SeqCst→Acquire in from_raw** + **lazy move_dest load** (-1.9%): Reduced atomic ordering cost and skipped unnecessary move_dest load for non-Move cells.
+2. **Remove Box<dyn Error> from from_raw/update_marker_state** (-7.2%): Eliminated heap allocation on error paths. Huge impact on lookups (-19%).
+3. **Remove OnceCell from CellGuard** (-5.8%): cache() returns owned data directly, eliminating double-clone.
+4. **compare_key() + clone_value()** (-1.8%): Avoid cloning key+value for non-matching cells in get().
+5. **compare_key() in insert path** (-0.7%): Same optimization for insert scan.
+6. **Integer density checks** (-4.4%): Replace Rational::new() GCD computation with cross-multiplication in rebalance hot loop.
+7. **Avoid Key clone in find()** (neutral): Compare by reference in vEB tree traversal.
+8. **Make from_raw infallible** (-22.2%): Remove version re-read from from_raw. Validation deferred to compare_key/clone_value. Saves 1 atomic load + branch per cell.
+
+### Dead Ends
+- VecDeque→Vec in rebalance: no measurable improvement, VecDeque overhead negligible for small batches.
+- Direct ilog2 density lookup: no improvement, density_scale array is small.
