@@ -93,7 +93,8 @@ where
             // SAFETY: index_ptr points to valid BlockIndex inside Arc<RwLock<BlockIndex>>.
             // The seqlock validates that no concurrent write is in progress.
             let result = unsafe { &*self.index_ptr }.get(key);
-            let v2 = self.index_seqlock.load(Ordering::Acquire);
+            // Relaxed is sufficient for v2 — we only compare with v1, no subsequent reads depend on it
+            let v2 = self.index_seqlock.load(Ordering::Relaxed);
             if v1 == v2 {
                 return result;
             }
@@ -134,7 +135,7 @@ where
                 };
                 let block_ptr = block.cell_slice_ptr;
                 let gt = min_key > Key::Value(&key);
-                let v2 = self.index_seqlock.load(Ordering::Acquire);
+                let v2 = self.index_seqlock.load(Ordering::Relaxed);
                 if v1 == v2 {
                     break (block_ptr, gt);
                 }
@@ -296,7 +297,7 @@ where
                             Node::Leaf(existing_min, _) => *existing_min != current_min,
                             _ => false,
                         };
-                        let v2 = self.index_seqlock.load(Ordering::Acquire);
+                        let v2 = self.index_seqlock.load(Ordering::Relaxed);
                         if v1 == v2 { break 'check result; }
                     };
 
