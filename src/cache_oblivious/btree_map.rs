@@ -305,7 +305,8 @@ where
         // trying to move, invalidating our snapshot of which cells need to be relocated.
         'retry: loop {
             let mut count = 1;
-            let mut cells_to_move: Vec<*const Cell<K, V>> = Vec::new();
+            // Pre-allocate with reasonable capacity to avoid reallocation
+            let mut cells_to_move: Vec<*const Cell<K, V>> = Vec::with_capacity(128);
 
             // Track the range of cells affected for computing block indices
             let mut last_cell_ptr = cell_ptr_start;
