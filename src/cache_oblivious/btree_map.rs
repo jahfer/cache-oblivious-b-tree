@@ -1186,7 +1186,8 @@ where
                     let go_left = match min_rhs {
                         Key::Supremum => true,
                         Key::Value(k) => search_key < k.borrow(),
-                        Key::Infimum => false,
+                        // Infimum is never stored in internal nodes
+                        Key::Infimum => unsafe { std::hint::unreachable_unchecked() },
                     };
                     if go_left {
                         nav = self.left_child(&nav);
