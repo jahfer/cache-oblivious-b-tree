@@ -66,6 +66,11 @@ across all operations.
 6. **Integer density checks** (-4.4%): Replace Rational::new() GCD computation with cross-multiplication in rebalance hot loop.
 7. **Avoid Key clone in find()** (neutral): Compare by reference in vEB tree traversal.
 8. **Make from_raw infallible** (-22.2%): Remove version re-read from from_raw. Validation deferred to compare_key/clone_value. Saves 1 atomic load + branch per cell.
+9. **Skip marker+version load for empty cells** (-0.9%): Zero atomic ops per empty cell.
+10. **Raw-pointer get() fast path** (-1.8%): Bypass CellGuard for common path in get().
+11. **Stack-allocate affected_blocks** (-8.2%): Replace Vec with MaybeUninit array. rand_insert -39.5%.
+12. **Skip write lock when min_key unchanged** (-3.4%): Avoids write lock acquisition for most inserts.
+13. **#[inline] on all hot-path methods** (-38.4%): VebNavigator, BlockSearchTree, CellGuard methods. Compiler couldn't inline across module boundaries without hints.
 
 ### Dead Ends
 - VecDeque→Vec in rebalance: no measurable improvement, VecDeque overhead negligible for small batches.

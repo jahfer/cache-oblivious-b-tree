@@ -94,7 +94,7 @@ pub enum MarkerState {
 
 impl MarkerState {
     /// Converts a u8 to MarkerState. Returns Empty for invalid values.
-    #[inline]
+    #[inline(always)]
     pub fn from_u8(v: u8) -> Self {
         match v {
             0 => MarkerState::Empty,
@@ -203,13 +203,13 @@ impl<K: Clone, V: Clone> Cell<K, V> {
     }
 
     /// Loads the current marker state.
-    #[inline]
+    #[inline(always)]
     pub fn load_marker_state(&self, ordering: AtomicOrdering) -> MarkerState {
         MarkerState::from_u8(self.marker_state.load(ordering))
     }
 
     /// Atomically sets the marker state, returning the previous state.
-    #[inline]
+    #[inline(always)]
     pub fn swap_marker_state(
         &self,
         new_state: MarkerState,
@@ -220,7 +220,7 @@ impl<K: Clone, V: Clone> Cell<K, V> {
 
     /// Atomically compares and exchanges the marker state.
     /// Returns Ok(old_state) on success, Err(current_state) on failure.
-    #[inline]
+    #[inline(always)]
     pub fn compare_exchange_marker_state(
         &self,
         expected: MarkerState,
@@ -315,19 +315,19 @@ pub struct CellGuard<'a, K: 'a + Clone, V: 'a + Clone> {
 
 impl<K: Clone, V: Clone> CellGuard<'_, K, V> {
     /// Returns `true` if this cell contains no key-value data.
-    #[inline]
+    #[inline(always)]
     pub fn is_empty(&self) -> bool {
         !self.is_filled
     }
 
     /// Returns the cached marker state.
-    #[inline]
+    #[inline(always)]
     pub fn marker_state(&self) -> MarkerState {
         self.cache_marker_state
     }
 
     /// Returns the cached move destination (only valid if marker_state is Move).
-    #[inline]
+    #[inline(always)]
     pub fn move_dest(&self) -> isize {
         self.cache_move_dest
     }
@@ -390,7 +390,7 @@ impl<K: Clone, V: Clone> CellGuard<'_, K, V> {
     ///
     /// # Safety
     /// Uses the same version-validation protocol as `cache()`.
-    #[inline]
+    #[inline(always)]
     pub fn compare_key<Q>(&self, search_key: &Q) -> Result<std::cmp::Ordering, CellReadError>
     where
         K: Borrow<Q>,
@@ -411,7 +411,7 @@ impl<K: Clone, V: Clone> CellGuard<'_, K, V> {
     /// Clones just the value from the cell, with version validation.
     ///
     /// Use after `compare_key()` confirms a match to avoid cloning the key.
-    #[inline]
+    #[inline(always)]
     pub fn clone_value(&self) -> Result<V, CellReadError> {
         let version = self.inner.version.load(AtomicOrdering::Acquire);
         if version != self.cache_version {
@@ -547,7 +547,7 @@ impl<'a, K: Clone, V: Clone> CellGuard<'a, K, V> {
     /// - The `Cell` will remain valid for the lifetime `'a`
     ///
     /// EXTREMELY HOT PATH!
-    #[inline]
+    #[inline(always)]
     pub unsafe fn from_raw(ptr: *const Cell<K, V>) -> CellGuard<'a, K, V> {
         // SAFETY: Caller guarantees ptr is valid and properly aligned
         let cell = &*ptr;
