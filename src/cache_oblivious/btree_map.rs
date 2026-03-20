@@ -1140,7 +1140,6 @@ where
         K: Borrow<Q>,
         Q: Ord,
     {
-        let key = Key::Value(search_key);
         let mut nav = self.root_navigator();
 
         loop {
@@ -1154,8 +1153,13 @@ where
                     }
                 }
                 Node::Internal { min_rhs } => {
-                    if min_rhs.is_supremum() || key < Key::Value(min_rhs.clone().unwrap().borrow())
-                    {
+                    // Compare by reference — no clone needed
+                    let go_left = match min_rhs {
+                        Key::Supremum => true,
+                        Key::Value(k) => search_key < k.borrow(),
+                        Key::Infimum => false,
+                    };
+                    if go_left {
                         nav = self.left_child(&nav);
                     } else {
                         nav = self.right_child(&nav);
