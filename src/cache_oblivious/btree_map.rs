@@ -108,93 +108,96 @@ where
                     continue;
                 }
 
-                // Non-empty cell
-                let cache = cell_guard.cache().unwrap().unwrap();
-
-                if Key::Value(&cache.key) < Key::Value(&key) {
-                    // This cell's key < our key, remember it as potential predecessor.
-                    // Any empty cell we saw before this is no longer valid as insertion point
-                    // because this cell should come before our insert key.
-                    predecessor_cell = Some(cell_guard);
-                    first_empty_after_predecessor = None; // Reset - need empty AFTER this cell
-                    continue;
-                } else if Key::Value(&cache.key) == Key::Value(&key) {
-                    // Duplicate key - just overwrite the value
-                    let result = cell_guard.update_marker_state(MarkerState::Inserting, 0);
-                    if result.is_err() {
+                // Non-empty cell — compare key by reference (no clone)
+                match cell_guard.compare_key(&key) {
+                    Ok(std::cmp::Ordering::Less) => {
+                        // This cell's key < our key, remember it as potential predecessor.
+                        // Any empty cell we saw before this is no longer valid as insertion point
+                        // because this cell should come before our insert key.
+                        predecessor_cell = Some(cell_guard);
+                        first_empty_after_predecessor = None; // Reset - need empty AFTER this cell
                         continue;
                     }
-
-                    // SAFETY: We successfully set Inserting marker, claiming exclusive
-                    // write access to this cell's value. The CAS on marker succeeded,
-                    // so no other thread can be writing to this cell simultaneously.
-                    unsafe {
-                        cell_guard.inner.value.get().write(Some(value));
-                    };
-
-                    inserted_cell_ptr = Some(cell_guard.inner as *const Cell<K, V>);
-
-                    // Update version and reset marker to Empty.
-                    // Release ordering ensures the preceding UnsafeCell writes to value
-                    // are visible to any thread that subsequently Acquire-loads version.
-                    let next_version = cell_guard.cache_version + 1;
-                    cell_guard
-                        .inner
-                        .version
-                        .store(next_version, Ordering::Release);
-                    cell_guard
-                        .inner
-                        .marker_state
-                        .store(MarkerState::Empty as u8, Ordering::Release);
-
-                    break 'insert_retry;
-                } else {
-                    // This cell's key > our key - we've found where to insert.
-                    // If we have an empty cell tracked, use it. Otherwise, rebalance.
-                    if let Some(mut empty_cell) = first_empty_after_predecessor {
-                        // Insert into the empty cell
-                        let result = empty_cell.update_marker_state(MarkerState::Inserting, 0);
+                    Ok(std::cmp::Ordering::Equal) => {
+                        // Duplicate key - just overwrite the value
+                        let result = cell_guard.update_marker_state(MarkerState::Inserting, 0);
                         if result.is_err() {
-                            continue 'insert_retry;
+                            continue;
                         }
 
-                        // SAFETY: We successfully set Inserting marker via CAS,
-                        // claiming exclusive write access to this cell's key/value.
-                        // No other thread can write to this cell while we hold the marker.
+                        // SAFETY: We successfully set Inserting marker, claiming exclusive
+                        // write access to this cell's value. The CAS on marker succeeded,
+                        // so no other thread can be writing to this cell simultaneously.
                         unsafe {
-                            empty_cell.inner.key.get().write(Some(key));
-                            empty_cell.inner.value.get().write(Some(value));
+                            cell_guard.inner.value.get().write(Some(value));
                         };
 
-                        inserted_cell_ptr = Some(empty_cell.inner as *const Cell<K, V>);
+                        inserted_cell_ptr = Some(cell_guard.inner as *const Cell<K, V>);
 
                         // Update version and reset marker to Empty.
-                        // Release ordering ensures the preceding UnsafeCell writes to key/value
+                        // Release ordering ensures the preceding UnsafeCell writes to value
                         // are visible to any thread that subsequently Acquire-loads version.
-                        let next_version = empty_cell.cache_version + 1;
-                        empty_cell
+                        let next_version = cell_guard.cache_version + 1;
+                        cell_guard
                             .inner
                             .version
                             .store(next_version, Ordering::Release);
-                        empty_cell
+                        cell_guard
                             .inner
                             .marker_state
                             .store(MarkerState::Empty as u8, Ordering::Release);
 
                         break 'insert_retry;
                     }
+                    Ok(std::cmp::Ordering::Greater) => {
+                        // This cell's key > our key - we've found where to insert.
+                        // If we have an empty cell tracked, use it. Otherwise, rebalance.
+                        if let Some(mut empty_cell) = first_empty_after_predecessor {
+                            // Insert into the empty cell
+                            let result = empty_cell.update_marker_state(MarkerState::Inserting, 0);
+                            if result.is_err() {
+                                continue 'insert_retry;
+                            }
 
-                    // No empty cell available - need to rebalance to create space.
-                    // Rebalance from this cell (the first cell with key >= insert_key)
-                    // to shift it and subsequent cells rightward, creating a gap.
-                    drop(index); // Release read lock before rebalance
-                    let result = self.rebalance(cell_guard.inner, true);
-                    if result.has_affected_blocks() {
-                        affected_blocks.push(result.affected_blocks);
+                            // SAFETY: We successfully set Inserting marker via CAS,
+                            // claiming exclusive write access to this cell's key/value.
+                            // No other thread can write to this cell while we hold the marker.
+                            unsafe {
+                                empty_cell.inner.key.get().write(Some(key));
+                                empty_cell.inner.value.get().write(Some(value));
+                            };
+
+                            inserted_cell_ptr = Some(empty_cell.inner as *const Cell<K, V>);
+
+                            // Update version and reset marker to Empty.
+                            // Release ordering ensures the preceding UnsafeCell writes to key/value
+                            // are visible to any thread that subsequently Acquire-loads version.
+                            let next_version = empty_cell.cache_version + 1;
+                            empty_cell
+                                .inner
+                                .version
+                                .store(next_version, Ordering::Release);
+                            empty_cell
+                                .inner
+                                .marker_state
+                                .store(MarkerState::Empty as u8, Ordering::Release);
+
+                            break 'insert_retry;
+                        }
+
+                        // No empty cell available - need to rebalance to create space.
+                        // Rebalance from this cell (the first cell with key >= insert_key)
+                        // to shift it and subsequent cells rightward, creating a gap.
+                        drop(index); // Release read lock before rebalance
+                        let result = self.rebalance(cell_guard.inner, true);
+                        if result.has_affected_blocks() {
+                            affected_blocks.push(result.affected_blocks);
+                        }
+
+                        // Restart insert from the top - the gap is now created
+                        continue 'insert_retry;
                     }
-
-                    // Restart insert from the top - the gap is now created
-                    continue 'insert_retry;
+                    Err(_) => continue, // Version mismatch, retry
                 }
             }
 
