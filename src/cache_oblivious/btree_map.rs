@@ -691,41 +691,32 @@ where
                     // Fast empty check — no atomic loads
                     let key_ref = unsafe { &*cell.key.get() };
                     if let Some(k) = key_ref {
-                        // Cell has data. Check marker for Move state.
-                        let marker = cell.load_marker_state(Ordering::Acquire);
-                        if marker == MarkerState::Move {
-                            // Slow path: handle Move via CellGuard
-                            let cell_guard = unsafe { CellGuard::from_raw(ptr) };
-                            let dest_index = cell_guard.move_dest();
-                            let dest_ptr =
-                                unsafe { self.map.active_range.start.offset(dest_index) };
-                            let dest_guard = unsafe { CellGuard::from_raw(dest_ptr) };
-                            if !dest_guard.is_empty() {
-                                if let Ok(ordering) = dest_guard.compare_key(search_key) {
-                                    match ordering {
-                                        std::cmp::Ordering::Equal => {
-                                            if let Ok(val) = dest_guard.clone_value() {
-                                                return Some(val);
-                                            }
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                            }
-                            // Move handled, advance to next cell
-                            ptr = unsafe { ptr.add(1) };
-                            continue;
-                        }
-
                         // Normal cell: compare key by reference (no atomic, no clone)
+                        // For non-matching cells, we avoid the marker check entirely.
                         let cmp = k.borrow().cmp(search_key);
                         match cmp {
                             std::cmp::Ordering::Equal => {
-                                // Key match! Now validate version and clone value.
+                                // Key match — check marker for Move state before reading value
+                                let marker = cell.load_marker_state(Ordering::Acquire);
+                                if marker == MarkerState::Move {
+                                    // Cell was moved — follow move destination
+                                    let cell_guard = unsafe { CellGuard::from_raw(ptr) };
+                                    let dest_index = cell_guard.move_dest();
+                                    let dest_ptr =
+                                        unsafe { self.map.active_range.start.offset(dest_index) };
+                                    let dest_guard = unsafe { CellGuard::from_raw(dest_ptr) };
+                                    if !dest_guard.is_empty() {
+                                        if let Ok(val) = dest_guard.clone_value() {
+                                            return Some(val);
+                                        }
+                                    }
+                                    ptr = unsafe { ptr.add(1) };
+                                    continue;
+                                }
+                                // Not moving — validate version and clone value
                                 let version = cell.version.load(Ordering::Acquire);
                                 let val_ref = unsafe { &*cell.value.get() };
                                 if let Some(v) = val_ref {
-                                    // Re-read version to validate consistency
                                     let version2 = cell.version.load(Ordering::Acquire);
                                     if version == version2 {
                                         return Some(v.clone());
@@ -736,9 +727,17 @@ where
                                 if let Ok(val) = guard.clone_value() {
                                     return Some(val);
                                 }
-                                // Still failed, continue
                             }
-                            std::cmp::Ordering::Greater => return None,
+                            std::cmp::Ordering::Greater => {
+                                // Check if this cell is being moved — key may be stale
+                                let marker = cell.load_marker_state(Ordering::Acquire);
+                                if marker == MarkerState::Move {
+                                    // Don't trust this key — it's being moved
+                                    ptr = unsafe { ptr.add(1) };
+                                    continue;
+                                }
+                                return None;
+                            }
                             std::cmp::Ordering::Less => {}
                         }
                     }
