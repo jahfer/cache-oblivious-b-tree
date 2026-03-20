@@ -57,7 +57,7 @@ across all operations.
 - PMA density invariants must be preserved
 
 ## What's Been Tried
-### Wins
+### Wins (total -69% from 438ms → 136ms)
 1. **SeqCst→Acquire in from_raw** + **lazy move_dest load** (-1.9%): Reduced atomic ordering cost and skipped unnecessary move_dest load for non-Move cells.
 2. **Remove Box<dyn Error> from from_raw/update_marker_state** (-7.2%): Eliminated heap allocation on error paths. Huge impact on lookups (-19%).
 3. **Remove OnceCell from CellGuard** (-5.8%): cache() returns owned data directly, eliminating double-clone.
@@ -70,7 +70,10 @@ across all operations.
 10. **Raw-pointer get() fast path** (-1.8%): Bypass CellGuard for common path in get().
 11. **Stack-allocate affected_blocks** (-8.2%): Replace Vec with MaybeUninit array. rand_insert -39.5%.
 12. **Skip write lock when min_key unchanged** (-3.4%): Avoids write lock acquisition for most inserts.
-13. **#[inline] on all hot-path methods** (-38.4%): VebNavigator, BlockSearchTree, CellGuard methods. Compiler couldn't inline across module boundaries without hints.
+13. **#[inline] / #[inline(always)] on all hot-path methods** (-38.4% + -1.2%): VebNavigator, BlockSearchTree, CellGuard methods. Compiler couldn't inline across module boundaries without hints.
+14. **CODEGEN_UNITS=1** (-0.6%): Whole-program optimization via environment variable.
+15. **Relaxed ordering for from_raw loads** (-3.1%): Version/marker loads can be Relaxed since compare_key/clone_value do Acquire validation.
+16. **Remove dead marker field from CellData** (cleanup): Removed unused Marker construction from cache().
 
 ### Dead Ends
 - VecDeque→Vec in rebalance: no measurable improvement, VecDeque overhead negligible for small batches.
