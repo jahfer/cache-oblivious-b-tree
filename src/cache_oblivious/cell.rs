@@ -412,7 +412,7 @@ impl<K: Clone, V: Clone> CellGuard<'_, K, V> {
         &mut self,
         new_state: MarkerState,
         new_move_dest: isize,
-    ) -> Result<(), Box<dyn Error>> {
+    ) -> Result<(), CellWriteError> {
         // Store move_dest BEFORE the CAS on marker_state.
         // This ensures readers who see the Move state will always find a valid
         // move_dest value - they may see a stale value if CAS fails, but that's
@@ -433,7 +433,7 @@ impl<K: Clone, V: Clone> CellGuard<'_, K, V> {
         );
 
         if result.is_err() {
-            return Err(Box::new(CellWriteError {}));
+            return Err(CellWriteError {});
         }
 
         self.cache_marker_state = new_state;
@@ -517,7 +517,7 @@ impl<'a, K: Clone, V: Clone> CellGuard<'a, K, V> {
     ///
     /// EXTREMELY HOT PATH!
     #[must_use = "this returns a Result that should be checked for errors"]
-    pub unsafe fn from_raw(ptr: *const Cell<K, V>) -> Result<CellGuard<'a, K, V>, Box<dyn Error>> {
+    pub unsafe fn from_raw(ptr: *const Cell<K, V>) -> Result<CellGuard<'a, K, V>, CellError> {
         // SAFETY: Caller guarantees ptr is valid and properly aligned
         let cell = &*ptr;
         // Acquire ordering synchronizes with writers' Release stores, ensuring we see
@@ -536,7 +536,7 @@ impl<'a, K: Clone, V: Clone> CellGuard<'a, K, V> {
 
         let version_reread = cell.version.load(AtomicOrdering::Acquire);
         if version != version_reread {
-            return Err(Box::new(CellError::VersionMismatch));
+            return Err(CellError::VersionMismatch);
         }
 
         Ok(CellGuard {
