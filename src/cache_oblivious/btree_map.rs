@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
 
-use super::cell::{Cell, CellGuard, CellIterator, Key, MarkerState};
+use super::cell::{Cell, CellGuard, Key, MarkerState};
 use super::packed_memory_array::PackedMemoryArray;
 
 /// Result of a rebalance operation, indicating which blocks (leaves) were affected.

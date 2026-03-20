@@ -76,9 +76,16 @@ across all operations.
 16. **Remove dead marker field from CellData** (cleanup): Removed unused Marker construction from cache().
 
 ### Dead Ends
-- VecDeque→Vec in rebalance: no measurable improvement, VecDeque overhead negligible for small batches.
-- Direct ilog2 density lookup: no improvement, density_scale array is small.
-- Stack-allocate blocks_to_update in update_index_for_affected_blocks: no improvement.
-- Relax marker_state stores from Release to Relaxed: no improvement on ARM.
-- Precompute min_key comparison in insert: made seq_insert worse.
-- Simplify CellIterator by removing count field: made things worse.
+- VecDeque→Vec in rebalance: no improvement.
+- Direct ilog2 density lookup: no improvement.
+- Stack-allocate blocks_to_update: no improvement.
+- Relax marker_state stores: no improvement on ARM.
+- Precompute min_key comparison: made seq_insert worse.
+- Simplify CellIterator: made things worse.
+- LTO (thin/fat): no improvement beyond codegen-units=1.
+- #[repr(C)] on Cell: no improvement.
+- target-cpu=native: no improvement.
+- Skip index update via inserted key comparison: regression due to cross-block scan.
+- Track found_smaller_key: same cross-block issue.
+- Separate find_block() for get: no improvement (Key::from already cheap).
+- Remove Greater-arm marker check: within noise.
