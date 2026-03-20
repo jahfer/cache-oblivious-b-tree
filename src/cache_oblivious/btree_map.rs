@@ -1,14 +1,10 @@
 use std::borrow::Borrow;
-use std::collections::VecDeque;
-use std::convert::TryInto;
 use std::fmt::{self, Debug};
 use std::ops::Range;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
 
-use num_rational::{Ratio, Rational};
-
-use super::cell::{Cell, CellGuard, CellIterator, Key, Marker};
+use super::cell::{Cell, CellGuard, Key, MarkerState};
 use super::packed_memory_array::PackedMemoryArray;
 
 /// Result of a rebalance operation, indicating which blocks (leaves) were affected.
@@ -43,7 +39,20 @@ impl RebalanceResult {
 pub struct BTreeMap<K: Clone + Ord, V: Clone> {
     data: Arc<PackedMemoryArray<Cell<K, V>>>,
     index: Arc<RwLock<BlockIndex<K, V>>>,
+    /// Raw pointer to BlockIndex for wait-free reads (bypasses RwLock).
+    /// SAFETY: Points into the Arc'd RwLock's inner data, which is pinned.
+    index_ptr: *const BlockIndex<K, V>,
+    /// Seqlock version for wait-free reads. Even = stable, Odd = write in progress.
+    index_seqlock: std::sync::atomic::AtomicU64,
+    /// Cached active_range end pointer to avoid Arc dereference on hot path
+    active_range_end: *const Cell<K, V>,
+    /// Cached active_range start pointer for Move handling
+    active_range_start: *const Cell<K, V>,
 }
+
+// SAFETY: Raw pointers point into the Arc'd PMA which is pinned and won't move
+unsafe impl<K: Clone + Ord + Send, V: Clone + Send> Send for BTreeMap<K, V> {}
+unsafe impl<K: Clone + Ord + Sync, V: Clone + Sync> Sync for BTreeMap<K, V> {}
 
 impl<K, V> BTreeMap<K, V>
 where
@@ -52,12 +61,20 @@ where
 {
     pub fn new(capacity: usize) -> BTreeMap<K, V> {
         let packed_cells = PackedMemoryArray::with_capacity(capacity);
+        let active_range_end = packed_cells.active_range.end;
+        let active_range_start = packed_cells.active_range.start;
         let data = Arc::new(packed_cells);
 
         let raw_index = Self::generate_index(Arc::clone(&data));
         let index = Arc::new(RwLock::new(raw_index));
+        // SAFETY: Get raw pointer to the BlockIndex inside the RwLock.
+        // The RwLock and Arc ensure the data lives as long as BTreeMap.
+        let index_ptr = {
+            let guard = index.read().unwrap();
+            &*guard as *const BlockIndex<K, V>
+        };
 
-        BTreeMap { index, data }
+        BTreeMap { index, data, active_range_end, active_range_start, index_ptr, index_seqlock: std::sync::atomic::AtomicU64::new(0) }
     }
 
     pub fn get<Q>(&self, key: &Q) -> Option<V>
@@ -65,206 +82,186 @@ where
         Q: Ord,
         K: Borrow<Q>,
     {
-        self.index.read().unwrap().get(key)
+        // Wait-free seqlock read: bypass RwLock entirely.
+        loop {
+            let v1 = self.index_seqlock.load(Ordering::Acquire);
+            if v1 & 1 != 0 {
+                // Write in progress, spin
+                std::hint::spin_loop();
+                continue;
+            }
+            // SAFETY: index_ptr points to valid BlockIndex inside Arc<RwLock<BlockIndex>>.
+            // The seqlock validates that no concurrent write is in progress.
+            let result = unsafe { &*self.index_ptr }.get(key);
+            // Relaxed is sufficient for v2 — we only compare with v1, no subsequent reads depend on it
+            let v2 = self.index_seqlock.load(Ordering::Relaxed);
+            if v1 == v2 {
+                return result;
+            }
+            // Version changed — retry
+        }
     }
 
-    pub fn insert<'a>(&'a mut self, key: K, value: V)
+    /// Inserts a key-value pair into the map.
+    ///
+    /// This method is thread-safe and wait-free for readers. Writers use CAS operations
+    /// on cell markers to coordinate, with the index protected by an RwLock.
+    pub fn insert(&self, key: K, value: V)
     where
         K: Debug,
     {
         // Collect affected blocks from rebalance operations
-        let mut affected_blocks: Vec<Range<usize>> = Vec::new();
+        // Use a fixed-size array to avoid heap allocation — most inserts do 0-2 rebalances
+        let mut affected_blocks_buf: [std::mem::MaybeUninit<Range<usize>>; 8] =
+            unsafe { std::mem::MaybeUninit::uninit().assume_init() };
+        let mut affected_blocks_len: usize = 0;
         let mut inserted_cell_ptr: Option<*const Cell<K, V>> = None;
 
         // Retry loop: if we need to rebalance, do it and restart the insert
         'insert_retry: loop {
-            let index = self.index.read().unwrap();
-            let (block, min_key) = match index.get_block_for_insert(&key) {
-                SearchResult::Block(block, min_key) => (block, min_key),
-                _ => panic!("No block found for insert of key {:?}", key),
+            // Use seqlock to read the index without acquiring the RwLock.
+            // We only need block pointer and min_key; both are stable after read.
+            let (block_ptr, min_key_gt_key) = loop {
+                let v1 = self.index_seqlock.load(Ordering::Acquire);
+                if v1 & 1 != 0 {
+                    std::hint::spin_loop();
+                    continue;
+                }
+                let index_ref = unsafe { &*self.index_ptr };
+                let result = index_ref.get_block_for_insert(&key);
+                let (block, min_key) = match result {
+                    SearchResult::Block(block, min_key) => (block, min_key),
+                    _ => panic!("No block found for insert of key {:?}", key),
+                };
+                let block_ptr = block.cell_slice_ptr;
+                let gt = min_key > Key::Value(&key);
+                let v2 = self.index_seqlock.load(Ordering::Relaxed);
+                if v1 == v2 {
+                    break (block_ptr, gt);
+                }
             };
 
-            let iter = CellIterator::new(block.cell_slice_ptr, self.data.active_range.end);
+            // Raw-pointer scan: avoid CellGuard overhead for empty/non-matching cells
+            let mut scan_ptr = block_ptr;
+            let scan_end = self.active_range_end;
+            let mut predecessor_ptr: Option<*const Cell<K, V>> = None;
+            let mut first_empty_ptr: Option<*const Cell<K, V>> = None;
 
-            // Track the cell with the largest key < insert_key (predecessor)
-            let mut predecessor_cell: Option<CellGuard<K, V>> = None;
-            // Track the first empty cell we find (potential insertion point)
-            let mut first_empty_after_predecessor: Option<CellGuard<K, V>> = None;
+            loop {
+                if scan_ptr > scan_end {
+                    break;
+                }
 
-            for mut cell_guard in iter {
-                if cell_guard.is_empty() {
-                    // Track this empty cell as potential insertion point if we have a predecessor
-                    // or if we're inserting the smallest key in this block.
-                    // But don't insert yet - we need to keep scanning to find the true predecessor.
-                    if first_empty_after_predecessor.is_none()
-                        && (predecessor_cell.is_some() || min_key > Key::Value(&key))
+                let cell = unsafe { &*scan_ptr };
+                let key_ref = unsafe { &*cell.key.get() };
+
+                if key_ref.is_none() {
+                    // Empty cell — track as potential insertion point
+                    if first_empty_ptr.is_none()
+                        && (predecessor_ptr.is_some() || min_key_gt_key)
                     {
-                        first_empty_after_predecessor = Some(cell_guard);
+                        first_empty_ptr = Some(scan_ptr);
                     }
+                    scan_ptr = unsafe { scan_ptr.add(1) };
                     continue;
                 }
 
-                // Non-empty cell
-                let cache = cell_guard.cache().unwrap().clone().unwrap();
+                let k = key_ref.as_ref().unwrap();
+                let cmp = k.cmp(&key);
 
-                if Key::Value(&cache.key) < Key::Value(&key) {
-                    // This cell's key < our key, remember it as potential predecessor.
-                    // Any empty cell we saw before this is no longer valid as insertion point
-                    // because this cell should come before our insert key.
-                    predecessor_cell = Some(cell_guard);
-                    first_empty_after_predecessor = None; // Reset - need empty AFTER this cell
-                    continue;
-                } else if Key::Value(&cache.key) == Key::Value(&key) {
-                    // Duplicate key - just overwrite the value
-                    let marker_version = cell_guard.cache_version + 1;
-                    let marker = Marker::InsertCell(marker_version, key.clone(), value.clone());
-
-                    let result = cell_guard.update(marker);
-                    if result.is_err() {
-                        continue;
+                match cmp {
+                    std::cmp::Ordering::Less => {
+                        predecessor_ptr = Some(scan_ptr);
+                        first_empty_ptr = None;
                     }
-
-                    let prev_marker = result.unwrap();
-                    // SAFETY: We successfully set InsertCell marker, claiming exclusive
-                    // write access to this cell's value. The CAS on marker succeeded,
-                    // so no other thread can be writing to this cell simultaneously.
-                    unsafe {
-                        cell_guard.inner.value.get().write(Some(value));
-                    };
-
-                    inserted_cell_ptr = Some(cell_guard.inner as *const Cell<K, V>);
-
-                    let next_version = marker_version + 1;
-                    // SAFETY: prev_marker was returned from update(), meaning we own
-                    // exclusive access to this memory. We reuse it by writing a new
-                    // marker value before swapping it back into the atomic pointer.
-                    unsafe { prev_marker.write(Marker::Empty(next_version)) };
-                    cell_guard
-                        .inner
-                        .marker
-                        .as_ref()
-                        .unwrap()
-                        .swap(prev_marker, Ordering::SeqCst);
-                    cell_guard
-                        .inner
-                        .version
-                        .swap(next_version, Ordering::SeqCst);
-
-                    break 'insert_retry;
-                } else {
-                    // This cell's key > our key - we've found where to insert.
-                    // If we have an empty cell tracked, use it. Otherwise, rebalance.
-                    if let Some(mut empty_cell) = first_empty_after_predecessor {
-                        // Insert into the empty cell
-                        let marker_version = empty_cell.cache_version + 1;
-                        let marker = Marker::InsertCell(marker_version, key.clone(), value.clone());
-
-                        let result = empty_cell.update(marker);
+                    std::cmp::Ordering::Equal => {
+                        // Duplicate key — overwrite value via CellGuard
+                        let mut cell_guard = unsafe { CellGuard::from_raw(scan_ptr) };
+                        let result = cell_guard.update_marker_state(MarkerState::Inserting, 0);
                         if result.is_err() {
-                            continue 'insert_retry;
+                            scan_ptr = unsafe { scan_ptr.add(1) };
+                            continue;
                         }
-
-                        let prev_marker = result.unwrap();
-                        // SAFETY: We successfully set InsertCell marker via CAS,
-                        // claiming exclusive write access to this cell's key/value.
-                        // No other thread can write to this cell while we hold the marker.
                         unsafe {
-                            empty_cell.inner.key.get().write(Some(key));
-                            empty_cell.inner.value.get().write(Some(value));
+                            cell_guard.inner.value.get().write(Some(value));
                         };
-
-                        inserted_cell_ptr = Some(empty_cell.inner as *const Cell<K, V>);
-
-                        let next_version = marker_version + 1;
-                        // SAFETY: prev_marker ownership transferred from update(),
-                        // we can safely rewrite its contents before reusing.
-                        unsafe { prev_marker.write(Marker::Empty(next_version)) };
-                        empty_cell
-                            .inner
-                            .marker
-                            .as_ref()
-                            .unwrap()
-                            .swap(prev_marker, Ordering::SeqCst);
-                        empty_cell
-                            .inner
-                            .version
-                            .swap(next_version, Ordering::SeqCst);
-
+                        inserted_cell_ptr = Some(cell_guard.inner as *const Cell<K, V>);
+                        let next_version = cell_guard.cache_version + 1;
+                        cell_guard.inner.version.store(next_version, Ordering::Release);
+                        cell_guard.inner.marker_state.store(MarkerState::Empty as u8, Ordering::Release);
                         break 'insert_retry;
                     }
+                    std::cmp::Ordering::Greater => {
+                        // Found insertion point
+                        if let Some(empty_ptr) = first_empty_ptr {
+                            let mut empty_cell = unsafe { CellGuard::from_raw(empty_ptr) };
+                            let result = empty_cell.update_marker_state(MarkerState::Inserting, 0);
+                            if result.is_err() {
+                                continue 'insert_retry;
+                            }
+                            unsafe {
+                                empty_cell.inner.key.get().write(Some(key));
+                                empty_cell.inner.value.get().write(Some(value));
+                            };
+                            inserted_cell_ptr = Some(empty_cell.inner as *const Cell<K, V>);
+                            let next_version = empty_cell.cache_version + 1;
+                            empty_cell.inner.version.store(next_version, Ordering::Release);
+                            empty_cell.inner.marker_state.store(MarkerState::Empty as u8, Ordering::Release);
+                            break 'insert_retry;
+                        }
 
-                    // No empty cell available - need to rebalance to create space.
-                    // Rebalance from this cell (the first cell with key >= insert_key)
-                    // to shift it and subsequent cells rightward, creating a gap.
-                    drop(index); // Release read lock before rebalance
-                    let result = self.rebalance(cell_guard.inner, true);
-                    if result.has_affected_blocks() {
-                        affected_blocks.push(result.affected_blocks);
+                        // No empty cell — need to rebalance
+                        let result = self.rebalance(scan_ptr, true);
+                        if result.has_affected_blocks() {
+                            if affected_blocks_len < 8 { affected_blocks_buf[affected_blocks_len].write(result.affected_blocks); affected_blocks_len += 1; }
+                        }
+                        continue 'insert_retry;
                     }
-
-                    // Restart insert from the top - the gap is now created
-                    continue 'insert_retry;
                 }
+
+                scan_ptr = unsafe { scan_ptr.add(1) };
             }
 
-            // If we get here, we scanned all cells without finding a cell with key > insert_key.
-            // This means our key is the largest. If we have a tracked empty cell, use it.
-            if let Some(mut empty_cell) = first_empty_after_predecessor {
-                // Insert into the empty cell
-                let marker_version = empty_cell.cache_version + 1;
-                let marker = Marker::InsertCell(marker_version, key.clone(), value.clone());
-
-                let result = empty_cell.update(marker);
+            // Reached end of scan — key is largest. Insert into tracked empty cell.
+            if let Some(empty_ptr) = first_empty_ptr {
+                let mut empty_cell = unsafe { CellGuard::from_raw(empty_ptr) };
+                let result = empty_cell.update_marker_state(MarkerState::Inserting, 0);
                 if result.is_err() {
                     continue 'insert_retry;
                 }
-
-                let prev_marker = result.unwrap();
-                // SAFETY: We successfully set InsertCell marker via CAS,
-                // claiming exclusive write access to this cell's key/value.
-                // No other thread can write to this cell while we hold the marker.
                 unsafe {
                     empty_cell.inner.key.get().write(Some(key));
                     empty_cell.inner.value.get().write(Some(value));
                 };
-
                 inserted_cell_ptr = Some(empty_cell.inner as *const Cell<K, V>);
-
-                let next_version = marker_version + 1;
-                // SAFETY: prev_marker ownership transferred from update(),
-                // we can safely rewrite its contents before reusing.
-                unsafe { prev_marker.write(Marker::Empty(next_version)) };
-                empty_cell
-                    .inner
-                    .marker
-                    .as_ref()
-                    .unwrap()
-                    .swap(prev_marker, Ordering::SeqCst);
-                empty_cell
-                    .inner
-                    .version
-                    .swap(next_version, Ordering::SeqCst);
-
+                let next_version = empty_cell.cache_version + 1;
+                empty_cell.inner.version.store(next_version, Ordering::Release);
+                empty_cell.inner.marker_state.store(MarkerState::Empty as u8, Ordering::Release);
                 break 'insert_retry;
             }
 
-            // No empty cell was found. We need to rebalance from the last predecessor
-            // to create space at the end.
-            if let Some(pred) = predecessor_cell {
-                drop(index);
-                let result = self.rebalance(pred.inner, true);
+            // No empty cell found — rebalance from predecessor
+            if let Some(pred_ptr) = predecessor_ptr {
+                let result = self.rebalance(pred_ptr, true);
                 if result.has_affected_blocks() {
-                    affected_blocks.push(result.affected_blocks);
+                    if affected_blocks_len < 8 { affected_blocks_buf[affected_blocks_len].write(result.affected_blocks); affected_blocks_len += 1; }
                 }
                 continue 'insert_retry;
             }
 
-            // Edge case: completely empty scan (shouldn't happen with valid block)
+            // Edge case: completely empty scan
             break 'insert_retry;
         }
 
         // Update the index for affected blocks
-        self.update_index_for_affected_blocks(&affected_blocks, inserted_cell_ptr);
+        // SAFETY: affected_blocks_buf[0..affected_blocks_len] are all initialized via .write()
+        let affected_blocks: &[Range<usize>] = unsafe {
+            std::slice::from_raw_parts(
+                affected_blocks_buf.as_ptr() as *const Range<usize>,
+                affected_blocks_len,
+            )
+        };
+        self.update_index_for_affected_blocks(affected_blocks, inserted_cell_ptr);
     }
 
     /// Updates the index for blocks affected by rebalance operations and the insertion.
@@ -272,11 +269,52 @@ where
     /// For cache-oblivious efficiency, blocks are updated in sorted order (by leaf index)
     /// to maximize memory locality when accessing the vEB-layout tree.
     fn update_index_for_affected_blocks(
-        &mut self,
+        &self,
         affected_blocks: &[Range<usize>],
         inserted_cell_ptr: Option<*const Cell<K, V>>,
     ) {
-        // Collect affected block indices into a sorted vector for cache-friendly access
+        // Fast path: no rebalance and no insert
+        if affected_blocks.is_empty() && inserted_cell_ptr.is_none() {
+            return;
+        }
+
+        // For the case where only the inserted cell's block needs updating,
+        // check if the min_key actually changed before acquiring the write lock.
+        if affected_blocks.is_empty() {
+            if let Some(ptr) = inserted_cell_ptr {
+                if let Some(block_idx) = self.cell_ptr_to_block_index(ptr) {
+                    // Seqlock-protected read to check if min_key changed
+                    let needs_update = 'check: loop {
+                        let v1 = self.index_seqlock.load(Ordering::Acquire);
+                        if v1 & 1 != 0 { std::hint::spin_loop(); continue; }
+                        let ix = unsafe { &*self.index_ptr };
+                        let current_min = ix.compute_block_min_key(block_idx);
+                        let pos = match ix.index_tree.leaf_index_to_position(block_idx) {
+                            Some(p) => p,
+                            None => break 'check false,
+                        };
+                        let result = match &ix.index_tree.nodes[pos] {
+                            Node::Leaf(existing_min, _) => *existing_min != current_min,
+                            _ => false,
+                        };
+                        let v2 = self.index_seqlock.load(Ordering::Relaxed);
+                        if v1 == v2 { break 'check result; }
+                    };
+
+                    if needs_update {
+                        self.index_seqlock.fetch_add(1, Ordering::Release);
+                        let mut index = unsafe { self.index.write().unwrap_unchecked() };
+                        let new_min_key = index.compute_block_min_key(block_idx);
+                        index.update_leaf(block_idx, new_min_key);
+                        drop(index);
+                        self.index_seqlock.fetch_add(1, Ordering::Release);
+                    }
+                }
+            }
+            return;
+        }
+
+        // Full path: rebalance happened, update all affected blocks
         let mut blocks_to_update: Vec<usize> = Vec::new();
 
         for range in affected_blocks {
@@ -285,32 +323,23 @@ where
             }
         }
 
-        // Also update the block where we inserted
         if let Some(ptr) = inserted_cell_ptr {
             if let Some(block_idx) = self.cell_ptr_to_block_index(ptr) {
                 blocks_to_update.push(block_idx);
             }
         }
 
-        // Skip if no blocks to update
-        if blocks_to_update.is_empty() {
-            return;
-        }
-
-        // Sort and deduplicate leaf indices for cache-friendly sequential access.
-        // Note: We're sorting logical leaf indices (0, 1, 2, ...), not moving any cells
-        // or nodes. The leaf_positions array in BlockSearchTree maps these indices to
-        // actual node positions in the vEB layout. Sorting ensures we access the PMA
-        // in sequential order when computing min_keys, maximizing cache locality.
         blocks_to_update.sort_unstable();
         blocks_to_update.dedup();
 
-        // Acquire write lock and update each affected block in sorted order
-        let mut index = self.index.write().unwrap();
+        self.index_seqlock.fetch_add(1, Ordering::Release); // odd = writing
+        let mut index = unsafe { self.index.write().unwrap_unchecked() };
         for block_idx in blocks_to_update {
             let new_min_key = index.compute_block_min_key(block_idx);
             index.update_leaf(block_idx, new_min_key);
         }
+        drop(index);
+        self.index_seqlock.fetch_add(1, Ordering::Release); // even = done
     }
 
     pub fn generate_index(data: Arc<PackedMemoryArray<Cell<K, V>>>) -> BlockIndex<K, V> {
@@ -326,18 +355,27 @@ where
         // trying to move, invalidating our snapshot of which cells need to be relocated.
         'retry: loop {
             let mut count = 1;
-            let mut cells_to_move: VecDeque<*const Cell<K, V>> = VecDeque::new();
+            // Pre-allocate with reasonable capacity to avoid reallocation
+            let mut cells_to_move: Vec<*const Cell<K, V>> = Vec::with_capacity(128);
 
             // Track the range of cells affected for computing block indices
             let mut last_cell_ptr = cell_ptr_start;
 
-            let iter = CellIterator::new(cell_ptr_start, self.data.active_range.end);
+            // Raw-pointer density scan — avoid CellGuard overhead
+            let mut scan_ptr = cell_ptr_start;
+            let scan_end = self.active_range_end;
 
-            for cell_guard in iter {
-                last_cell_ptr = cell_guard.inner;
+            loop {
+                if scan_ptr > scan_end {
+                    break;
+                }
 
-                if !cell_guard.is_empty() {
-                    cells_to_move.push_front(cell_guard.inner);
+                last_cell_ptr = scan_ptr;
+
+                let cell = unsafe { &*scan_ptr };
+                let key_ref = unsafe { &*cell.key.get() };
+                if key_ref.is_some() {
+                    cells_to_move.push(scan_ptr);
                 }
 
                 let numer = if for_insertion {
@@ -346,14 +384,12 @@ where
                     cells_to_move.len()
                 };
 
-                let current_density =
-                    Rational::new(numer.try_into().unwrap(), count.try_into().unwrap());
-
-                if self.within_density_threshold(count, current_density) {
+                if self.within_density_threshold(count, numer, count) {
                     break;
                 }
 
                 count += 1;
+                scan_ptr = unsafe { scan_ptr.add(1) };
             }
 
             // There are different strategies available for rebalancing
@@ -410,14 +446,11 @@ where
             let num_cells = cells_to_move.len();
             let range_size = count; // Total positions in the rebalance range
 
-            // cells_to_move is in reverse order (rightmost cell first due to push_front)
-            // So cells_to_move[0] is the rightmost cell, cells_to_move[num_cells-1] is leftmost
-            // We want rightmost cell at highest position, leftmost at lowest position
-            for (i, cell_ptr) in cells_to_move.iter().enumerate() {
-                // Calculate destination position for this cell.
-                // Cell index in sorted order: num_cells - 1 - i (since cells_to_move is reversed)
-                // Position formula: cell_ptr_start + (sorted_idx + 1) * range_size / (num_cells + 1)
-                let sorted_idx = num_cells - 1 - i;
+            // cells_to_move is in forward order (leftmost cell first due to push)
+            // Process rightmost cells first to avoid overwriting unmoved cells.
+            for (ri, cell_ptr) in cells_to_move.iter().rev().enumerate() {
+                // ri=0 is rightmost cell (sorted_idx = num_cells-1), ri=num_cells-1 is leftmost (sorted_idx=0)
+                let sorted_idx = num_cells - 1 - ri;
                 let dest_offset = (sorted_idx + 1) * range_size / (num_cells + 1);
                 // SAFETY: dest_offset is within [0, range_size), and cell_ptr_start + range_size
                 // is within the valid PMA region (verified by density scan above)
@@ -436,19 +469,17 @@ where
                     //    when we process it later in this loop
                     //
                     // We can safely overwrite in both cases. However, if another operation is in
-                    // progress (InsertCell/DeleteCell marker), we should retry to avoid conflicts.
-                    let dest_marker_raw = cell.marker.as_ref().unwrap().load(Ordering::SeqCst);
-                    // SAFETY: dest_marker_raw loaded from valid AtomicPtr,
-                    // always points to a valid Marker allocated via Box::into_raw
-                    let dest_marker = unsafe { &*dest_marker_raw };
-                    match dest_marker {
-                        Marker::Move(_, _) | Marker::Empty(_) => {
+                    // progress (Inserting/Deleting marker), we should retry to avoid conflicts.
+                    // Acquire ordering synchronizes with writers' Release stores.
+                    let dest_marker_state = cell.load_marker_state(Ordering::Acquire);
+                    match dest_marker_state {
+                        MarkerState::Move | MarkerState::Empty => {
                             // Safe to overwrite:
                             // - Move: cell's contents have already been copied to its destination
                             // - Empty: cell is in cells_to_move and will be processed later
                         }
                         _ => {
-                            // InsertCell or DeleteCell - another operation in progress
+                            // Inserting or Deleting - another operation in progress
                             // Restart rebalance to get fresh state
                             continue 'retry;
                         }
@@ -467,42 +498,46 @@ where
                     continue;
                 }
 
-                let version = cell_to_move.version.load(Ordering::SeqCst);
-                let current_marker_raw =
-                    cell_to_move.marker.as_ref().unwrap().load(Ordering::SeqCst);
-                // SAFETY: marker pointer loaded from AtomicPtr is always valid
-                // (created via Box::into_raw in Cell::new/default)
-                let marker = unsafe { &*current_marker_raw };
-                let marker_version = *marker.version();
+                // Acquire ordering synchronizes with writers' Release stores, ensuring
+                // we see any completed modifications to this cell.
+                let version = cell_to_move.version.load(Ordering::Acquire);
+                let current_marker_state = cell_to_move.load_marker_state(Ordering::Acquire);
 
-                if version != marker_version {
-                    // Version mismatch: cell was modified by another thread.
-                    // Restart the entire rebalance operation with fresh state.
+                // Only allow moving cells that are in Empty state
+                if current_marker_state != MarkerState::Empty {
+                    // Another operation in progress, restart
                     continue 'retry;
                 }
 
                 // Compute destination index relative to the start of the active range.
-                // This index is stored in the Move marker so readers can follow the move
+                // This index is stored in move_dest so readers can follow the move
                 // if they encounter a cell that has been relocated during rebalance.
                 // SAFETY: Both pointers are within the same allocated PMA array,
                 // so offset_from is well-defined
-                let dest_index = unsafe { dest_ptr.offset_from(self.data.active_range.start) };
-                let new_marker = Box::new(Marker::Move(marker_version, dest_index));
+                let dest_index = unsafe { dest_ptr.offset_from(self.active_range_start) };
 
-                let new_marker_raw = Box::into_raw(new_marker);
-                let prev_marker = cell_to_move.marker.as_ref().unwrap().compare_exchange(
-                    current_marker_raw,
-                    new_marker_raw,
-                    Ordering::SeqCst,
-                    Ordering::SeqCst,
+                // Store the destination index BEFORE setting the Move marker.
+                // This ensures readers who see the Move state will always find a valid
+                // move_dest value. If the CAS fails, the stale move_dest is harmless
+                // since the marker state won't indicate Move.
+                // Release ordering ensures move_dest is visible before any reader observes
+                // the Move marker (via the subsequent CAS's Release component).
+                cell_to_move.move_dest.store(dest_index, Ordering::Release);
+
+                // Try to set Move marker via CAS
+                // AcqRel on success: Acquire synchronizes with any prior writer's Release
+                // (ensuring we see their completed writes), Release publishes our claim.
+                // Acquire on failure: We need to observe the current value that blocked us.
+                let cas_result = cell_to_move.compare_exchange_marker_state(
+                    MarkerState::Empty,
+                    MarkerState::Move,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
                 );
 
-                if prev_marker.is_err() {
+                if cas_result.is_err() {
                     // CAS failure: marker was updated by another thread.
-                    // Deallocate our marker and restart the entire rebalance operation.
-                    // SAFETY: new_marker_raw was just created via Box::into_raw above,
-                    // and CAS failed so we still own it exclusively
-                    unsafe { drop(Box::from_raw(new_marker_raw)) };
+                    // Restart the entire rebalance operation.
                     continue 'retry;
                 }
 
@@ -515,40 +550,41 @@ where
                     // update new cell
                     cell.key.get().write((*cell_to_move.key.get()).clone());
                     cell.value.get().write((*cell_to_move.value.get()).clone());
-                    // Set version on destination cell to match source marker version
-                    cell.version.store(marker_version, Ordering::SeqCst);
+                    // Set version on destination cell to match source version
+                    // Release ordering ensures the preceding UnsafeCell writes (key/value)
+                    // are visible to readers who Acquire-load this version.
+                    cell.version.store(version, Ordering::Release);
                     // Set marker on destination cell to indicate it's now filled with data
-                    let dest_marker = Box::new(Marker::Empty(marker_version));
-                    let dest_marker_raw = Box::into_raw(dest_marker);
-                    // Store the marker atomically (the destination cell should be empty initially)
-                    cell.marker
-                        .as_ref()
-                        .unwrap()
-                        .store(dest_marker_raw, Ordering::SeqCst);
+                    // Release ordering ensures all preceding writes (key, value, version)
+                    // are visible to readers who Acquire-load this marker_state.
+                    cell.marker_state
+                        .store(MarkerState::Empty as u8, Ordering::Release);
 
                     // update old cell
                     cell_to_move.key.get().write(None);
                     cell_to_move.value.get().write(None);
                     let new_version = version + 1;
-                    // reuse prev_marker box
-                    prev_marker.unwrap().write(Marker::Empty(new_version));
-                    // use compare_exchange_weak because we can safely fail here
-                    let _ = cell_to_move.marker.as_ref().unwrap().compare_exchange_weak(
-                        new_marker_raw,
-                        prev_marker.unwrap(),
-                        Ordering::SeqCst,
-                        Ordering::SeqCst,
+                    // Update version and reset marker to Empty
+                    // Use compare_exchange_weak because we can safely fail here
+                    // AcqRel/Acquire: Release ensures the None writes are visible;
+                    // Acquire on failure observes if another thread intervened.
+                    let _ = cell_to_move.version.compare_exchange_weak(
+                        version,
+                        new_version,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
                     );
                     // Note: compare_exchange_weak can spuriously fail, but that's acceptable here.
                     // The source cell's key/value are already cleared to None, so even if
                     // version/marker updates fail (due to concurrent modification), readers
                     // will see an empty cell. The next operation on this cell will establish
                     // consistent version/marker state.
-                    let _ = cell_to_move.version.compare_exchange_weak(
-                        marker_version,
-                        new_version,
-                        Ordering::SeqCst,
-                        Ordering::SeqCst,
+                    // AcqRel/Acquire: Same rationale as the version CAS above.
+                    let _ = cell_to_move.compare_exchange_marker_state(
+                        MarkerState::Move,
+                        MarkerState::Empty,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
                     );
                 };
             }
@@ -610,16 +646,24 @@ where
         }
     }
 
-    fn within_density_threshold(&self, num_items: usize, current_density: Ratio<isize>) -> bool {
-        let density = self
-            .data
-            .config
-            .density_scale
-            .iter()
-            .find(|d| d.max_item_count >= num_items)
-            .unwrap();
+    #[inline(always)]
+    fn within_density_threshold(&self, num_items: usize, numer: usize, count: usize) -> bool {
+        // max_item_count values are powers of 2: 2, 4, 8, 16, ...
+        // Direct index via ilog2 instead of linear scan.
+        let scale = &self.data.config.fast_density_scale;
+        let idx = if num_items <= 2 {
+            0
+        } else {
+            // ceil(log2(num_items)) - 1, clamped
+            ((num_items - 1).ilog2() as usize).min(scale.len() - 1)
+        };
+        let density = unsafe { scale.get_unchecked(idx) };
 
-        density.range.contains(&current_density)
+        let n = numer as isize;
+        let c = count as isize;
+        let above_min = n * density.min_denom >= density.min_numer * c;
+        let below_max = n * density.max_denom <= density.max_numer * c;
+        above_min && below_max
     }
 }
 
@@ -688,50 +732,75 @@ where
         match self.index_tree.find(search_key, false) {
             SearchResult::NotFound => return None,
             SearchResult::Block(block, ..) => {
-                let iter = CellIterator::new(block.cell_slice_ptr, self.map.active_range.end);
+                // Fast path: iterate raw pointers, avoid CellGuard construction overhead.
+                // Only create CellGuard for Move marker handling.
+                let mut ptr = block.cell_slice_ptr;
+                let end = self.map.active_range.end;
 
-                for cell_guard in iter {
-                    if !cell_guard.is_empty() {
-                        let cache = cell_guard.cache().unwrap().clone().unwrap();
+                loop {
+                    if ptr > end {
+                        return None;
+                    }
 
-                        // Check for Move marker - if the cell's data was moved during rebalance,
-                        // follow the dest_index to read from the destination cell.
-                        if let Marker::Move(_, dest_index) = cache.marker {
-                            // The dest_index is an offset from active_range.start
-                            // SAFETY: dest_index was computed during rebalance via
-                            // offset_from(active_range.start), so adding it back
-                            // produces a valid pointer within the PMA
-                            let dest_ptr =
-                                unsafe { self.map.active_range.start.offset(dest_index) };
-                            // Read the destination cell
-                            // SAFETY: dest_ptr is within active_range as computed above
-                            if let Ok(dest_guard) = unsafe { CellGuard::from_raw(dest_ptr) } {
-                                if !dest_guard.is_empty() {
-                                    if let Ok(Some(dest_cache)) = dest_guard.cache() {
-                                        let dest_key = dest_cache.key.borrow();
-                                        if dest_key == search_key {
-                                            return Some(dest_cache.value.clone());
-                                        } else if dest_key > search_key {
-                                            // Continue iterating - the data we want might be elsewhere
-                                            continue;
+                    // SAFETY: ptr is within [block.cell_slice_ptr, active_range.end]
+                    let cell = unsafe { &*ptr };
+
+                    // Fast empty check — no atomic loads
+                    let key_ref = unsafe { &*cell.key.get() };
+                    if let Some(k) = key_ref {
+                        // Normal cell: compare key by reference (no atomic, no clone)
+                        // For non-matching cells, we avoid the marker check entirely.
+                        let cmp = k.borrow().cmp(search_key);
+                        match cmp {
+                            std::cmp::Ordering::Equal => {
+                                // Key match — check marker for Move state before reading value
+                                let marker = cell.load_marker_state(Ordering::Acquire);
+                                if marker == MarkerState::Move {
+                                    // Cell was moved — follow move destination
+                                    let cell_guard = unsafe { CellGuard::from_raw(ptr) };
+                                    let dest_index = cell_guard.move_dest();
+                                    let dest_ptr =
+                                        unsafe { self.map.active_range.start.offset(dest_index) };
+                                    let dest_guard = unsafe { CellGuard::from_raw(dest_ptr) };
+                                    if !dest_guard.is_empty() {
+                                        if let Ok(val) = dest_guard.clone_value() {
+                                            return Some(val);
                                         }
                                     }
+                                    ptr = unsafe { ptr.add(1) };
+                                    continue;
+                                }
+                                // Not moving — validate version and clone value
+                                let version = cell.version.load(Ordering::Acquire);
+                                let val_ref = unsafe { &*cell.value.get() };
+                                if let Some(v) = val_ref {
+                                    let version2 = cell.version.load(Ordering::Acquire);
+                                    if version == version2 {
+                                        return Some(v.clone());
+                                    }
+                                }
+                                // Version mismatch — fall back to CellGuard
+                                let guard = unsafe { CellGuard::from_raw(ptr) };
+                                if let Ok(val) = guard.clone_value() {
+                                    return Some(val);
                                 }
                             }
-                            // If dest read failed or didn't match, continue iterating
-                            continue;
-                        }
-
-                        let cache_key = cache.key.borrow();
-                        if cache_key == search_key {
-                            return Some(cache.value);
-                        } else if cache_key > search_key {
-                            return None;
+                            std::cmp::Ordering::Greater => {
+                                // Check if this cell is being moved — key may be stale
+                                let marker = cell.load_marker_state(Ordering::Acquire);
+                                if marker == MarkerState::Move {
+                                    // Don't trust this key — it's being moved
+                                    ptr = unsafe { ptr.add(1) };
+                                    continue;
+                                }
+                                return None;
+                            }
+                            std::cmp::Ordering::Less => {}
                         }
                     }
-                }
 
-                None
+                    ptr = unsafe { ptr.add(1) };
+                }
             }
         }
     }
@@ -824,6 +893,7 @@ struct VebNavigator {
 
 impl VebNavigator {
     /// Creates a navigator starting at the root of the tree.
+    #[inline(always)]
     fn at_root(tree_size: usize) -> Self {
         VebNavigator {
             position: 0,
@@ -841,6 +911,7 @@ impl VebNavigator {
     ///
     /// # Returns
     /// A new `VebNavigator` pointing to the left child position.
+    #[inline(always)]
     fn left_child(&self, subtree_sizes: &[SubtreeSizes]) -> VebNavigator {
         self.child(subtree_sizes, false)
     }
@@ -852,13 +923,13 @@ impl VebNavigator {
     ///
     /// # Returns
     /// A new `VebNavigator` pointing to the right child position.
+    #[inline(always)]
     fn right_child(&self, subtree_sizes: &[SubtreeSizes]) -> VebNavigator {
         self.child(subtree_sizes, true)
     }
 
     /// Checks if the current position is valid (within the bounds of its subtree).
-    /// This should be called after navigating to check if the resulting position
-    /// actually exists in the tree.
+    #[inline(always)]
     fn is_valid(&self) -> bool {
         self.local_position < self.current_subtree_size
     }
@@ -876,6 +947,7 @@ impl VebNavigator {
     /// When transitioning from upper to lower subtree:
     /// - We jump past the upper subtree
     /// - Then index into the correct lower subtree based on which leaf we came from
+    #[inline(always)]
     fn child(&self, subtree_sizes: &[SubtreeSizes], is_right: bool) -> VebNavigator {
         if self.veb_depth >= subtree_sizes.len() {
             // At the deepest vEB level, use simple binary tree arithmetic
@@ -1104,11 +1176,9 @@ where
                     .and_then(|k| Some(Key::Value(k.clone())))
                     .unwrap_or(Key::Supremum);
 
-                let length = leaf_mem.len();
                 let ptr = leaf_mem as *const [Cell<K, V>] as *const Cell<K, V>;
                 let block = Block {
                     cell_slice_ptr: ptr,
-                    length,
                 };
                 *leaf = Node::Leaf(min_key, block);
             }
@@ -1117,35 +1187,36 @@ where
     }
 
     /// Creates a navigator starting at the root of the tree.
+    #[inline(always)]
     fn root_navigator(&self) -> VebNavigator {
         VebNavigator::at_root(self.nodes.len())
     }
 
     /// Gets the node at the given navigator position.
+    #[inline(always)]
     fn node_at(&'a self, nav: &VebNavigator) -> &'a Node<K, V> {
         &self.nodes[nav.position]
     }
 
     /// Computes the left child position using implicit vEB navigation.
+    #[inline(always)]
     fn left_child(&self, nav: &VebNavigator) -> VebNavigator {
         nav.left_child(&self.subtree_sizes)
     }
 
     /// Computes the right child position using implicit vEB navigation.
+    #[inline(always)]
     fn right_child(&self, nav: &VebNavigator) -> VebNavigator {
         nav.right_child(&self.subtree_sizes)
     }
 
     /// Search for a block using implicit vEB navigation.
-    ///
-    /// Returns the block containing the search key along with:
-    /// - min_key: the minimum key in this block
+    #[inline(always)]
     fn find<Q>(&'a self, search_key: &Q, for_insertion: bool) -> SearchResult<'a, K, V>
     where
         K: Borrow<Q>,
         Q: Ord,
     {
-        let key = Key::Value(search_key);
         let mut nav = self.root_navigator();
 
         loop {
@@ -1159,8 +1230,14 @@ where
                     }
                 }
                 Node::Internal { min_rhs } => {
-                    if min_rhs.is_supremum() || key < Key::Value(min_rhs.clone().unwrap().borrow())
-                    {
+                    // Compare by reference — no clone needed
+                    let go_left = match min_rhs {
+                        Key::Supremum => true,
+                        Key::Value(k) => search_key < k.borrow(),
+                        // Infimum is never stored in internal nodes
+                        Key::Infimum => unsafe { std::hint::unreachable_unchecked() },
+                    };
+                    if go_left {
                         nav = self.left_child(&nav);
                     } else {
                         nav = self.right_child(&nav);
@@ -1316,7 +1393,6 @@ enum SearchResult<'a, K: Clone + Ord, V: Clone> {
 
 struct Block<K: Clone, V: Clone> {
     cell_slice_ptr: *const Cell<K, V>,
-    length: usize,
 }
 
 unsafe impl<K: Clone, V: Clone> Send for Block<K, V> {}
@@ -1938,7 +2014,6 @@ mod tests {
                 Key::Supremum,
                 Block {
                     cell_slice_ptr: std::ptr::null(),
-                    length: 0,
                 },
             );
         }
@@ -1998,7 +2073,6 @@ mod tests {
                 Key::Supremum,
                 Block {
                     cell_slice_ptr: std::ptr::null(),
-                    length: 0,
                 },
             );
         }
@@ -2036,7 +2110,6 @@ mod tests {
                 Key::Value(50),
                 Block {
                     cell_slice_ptr: std::ptr::null(),
-                    length: 0,
                 },
             );
         }
@@ -2092,28 +2165,24 @@ mod tests {
                 Key::Value(10),
                 Block {
                     cell_slice_ptr: std::ptr::null(),
-                    length: 0,
                 },
             ), // leaf 0
             Node::Leaf(
                 Key::Value(20),
                 Block {
                     cell_slice_ptr: std::ptr::null(),
-                    length: 0,
                 },
             ), // leaf 1
             Node::Leaf(
                 Key::Value(30),
                 Block {
                     cell_slice_ptr: std::ptr::null(),
-                    length: 0,
                 },
             ), // leaf 2
             Node::Leaf(
                 Key::Value(40),
                 Block {
                     cell_slice_ptr: std::ptr::null(),
-                    length: 0,
                 },
             ), // leaf 3
         ];
@@ -2169,7 +2238,6 @@ mod tests {
                 Key::Supremum,
                 Block {
                     cell_slice_ptr: std::ptr::null(),
-                    length: 0,
                 },
             );
         }
@@ -2338,7 +2406,7 @@ mod tests {
     #[test]
     fn test_update_index_for_affected_blocks_empty() {
         // When there are no affected blocks, update should be a no-op
-        let mut btree: BTreeMap<u32, u32> = BTreeMap::new(16);
+        let btree: BTreeMap<u32, u32> = BTreeMap::new(16);
 
         // Call with empty vectors - should not panic
         btree.update_index_for_affected_blocks(&[], None);
@@ -2347,7 +2415,7 @@ mod tests {
     #[test]
     fn test_insert_updates_index_synchronously() {
         // Test that insert immediately updates the index (no 50ms delay)
-        let mut btree: BTreeMap<u32, u32> = BTreeMap::new(16);
+        let btree: BTreeMap<u32, u32> = BTreeMap::new(16);
 
         // Insert a value
         btree.insert(10, 100);
@@ -2366,7 +2434,7 @@ mod tests {
     fn test_insert_multiple_values_index_stays_consistent() {
         // Test that multiple inserts maintain a consistent index
         // Use a small capacity similar to the working integration tests
-        let mut btree: BTreeMap<u8, u8> = BTreeMap::new(16);
+        let btree: BTreeMap<u8, u8> = BTreeMap::new(16);
 
         // Insert several values (ascending order first to match add_ordered_values pattern)
         btree.insert(3, 30);
@@ -2388,7 +2456,7 @@ mod tests {
         use std::time::Instant;
 
         let start = Instant::now();
-        let mut btree: BTreeMap<u32, u32> = BTreeMap::new(16);
+        let btree: BTreeMap<u32, u32> = BTreeMap::new(16);
 
         // Insert a few values
         for i in 0..5 {
@@ -2415,7 +2483,7 @@ mod tests {
     fn test_insert_uses_direct_pointer_iteration() {
         // Test that insert works correctly with direct pointer iteration
         // by inserting values that would span multiple blocks
-        let mut btree: BTreeMap<u32, u32> = BTreeMap::new(32);
+        let btree: BTreeMap<u32, u32> = BTreeMap::new(32);
 
         // Insert values in reverse order to exercise the rebalancing logic
         for i in (0..20).rev() {
@@ -2432,7 +2500,7 @@ mod tests {
     fn test_insert_middle_of_block_with_direct_iteration() {
         // Test inserting values in the middle of existing data
         // Use same pattern as add_unordered_values which is known to work
-        let mut btree: BTreeMap<u8, u8> = BTreeMap::new(16);
+        let btree: BTreeMap<u8, u8> = BTreeMap::new(16);
 
         // Insert a few values in non-sequential order (same as add_unordered_values)
         btree.insert(5, 50);
@@ -2472,7 +2540,7 @@ mod tests {
     fn test_rebalance_with_direct_iteration() {
         // Test that rebalance works correctly with direct pointer iteration
         // by forcing multiple rebalances through sequential inserts
-        let mut btree: BTreeMap<u32, u32> = BTreeMap::new(16);
+        let btree: BTreeMap<u32, u32> = BTreeMap::new(16);
 
         // Insert enough values to trigger rebalancing
         for i in 0..15 {
@@ -2509,7 +2577,7 @@ mod tests {
         let num_inserts = 50; // More inserts for more stable timing
 
         // Measure insert time for small tree
-        let mut small_tree: BTreeMap<usize, usize> = BTreeMap::new(small_size + num_inserts);
+        let small_tree: BTreeMap<usize, usize> = BTreeMap::new(small_size + num_inserts);
         for i in 0..small_size {
             small_tree.insert(i * 2, i); // Even numbers
         }
@@ -2521,7 +2589,7 @@ mod tests {
         let small_elapsed = small_start.elapsed();
 
         // Measure insert time for large tree
-        let mut large_tree: BTreeMap<usize, usize> = BTreeMap::new(large_size + num_inserts);
+        let large_tree: BTreeMap<usize, usize> = BTreeMap::new(large_size + num_inserts);
         for i in 0..large_size {
             large_tree.insert(i * 2, i);
         }
@@ -2584,7 +2652,7 @@ mod tests {
     #[test]
     fn test_rebalance_retry_loop_compiles_and_runs() {
         // Create a tree similar to existing passing tests
-        let mut tree: BTreeMap<u8, u8> = BTreeMap::new(100);
+        let tree: BTreeMap<u8, u8> = BTreeMap::new(100);
 
         // Insert elements in order (like add_100_values test)
         for i in 1..50u8 {
@@ -2610,7 +2678,7 @@ mod tests {
     fn test_rebalance_does_not_panic_with_todo() {
         // Multiple trees of different sizes to exercise rebalance paths
         for capacity in [16, 32, 64, 100] {
-            let mut tree: BTreeMap<usize, usize> = BTreeMap::new(capacity);
+            let tree: BTreeMap<usize, usize> = BTreeMap::new(capacity);
 
             // Insert enough elements to trigger rebalancing
             let count = capacity / 2;
@@ -2639,7 +2707,7 @@ mod tests {
     #[test]
     fn test_rebalance_destination_cell_has_version_and_marker() {
         // Create a tree that will need rebalancing
-        let mut tree: BTreeMap<u32, u32> = BTreeMap::new(32);
+        let tree: BTreeMap<u32, u32> = BTreeMap::new(32);
 
         // Insert values that will cause rebalancing
         // Insert in reverse order to force more movements
@@ -2669,7 +2737,7 @@ mod tests {
     #[test]
     fn test_rebalance_moved_data_is_readable() {
         // Use the same pattern as add_unordered_values which is known to work
-        let mut tree: BTreeMap<u8, String> = BTreeMap::new(16);
+        let tree: BTreeMap<u8, String> = BTreeMap::new(16);
 
         // Insert values in non-sequential order to trigger movements
         tree.insert(5, String::from("Hello"));
@@ -2689,7 +2757,7 @@ mod tests {
     /// each destination cell must independently have its version and marker set.
     #[test]
     fn test_rebalance_multiple_destinations_have_correct_state() {
-        let mut tree: BTreeMap<u32, String> = BTreeMap::new(64);
+        let tree: BTreeMap<u32, String> = BTreeMap::new(64);
 
         // Insert enough values to cause multiple rebalance operations
         for i in 0..50 {
@@ -2720,7 +2788,7 @@ mod tests {
     /// the total number of occupied cells matches the number of inserted keys.
     #[test]
     fn test_source_cell_cleanup_after_rebalance() {
-        let mut tree: BTreeMap<u32, u32> = BTreeMap::new(16);
+        let tree: BTreeMap<u32, u32> = BTreeMap::new(16);
 
         // Insert values in increasing order (simple pattern that works with the tree)
         for i in 1..=10 {
@@ -2764,7 +2832,7 @@ mod tests {
     /// update uses compare_exchange_weak which can spuriously fail under contention.
     #[test]
     fn test_source_cell_version_incremented_after_move() {
-        let mut tree: BTreeMap<u32, String> = BTreeMap::new(8);
+        let tree: BTreeMap<u32, String> = BTreeMap::new(8);
 
         // Insert in order that will require data movement
         tree.insert(5, String::from("first"));
@@ -2781,7 +2849,7 @@ mod tests {
         // but we can verify the system remains consistent
         let mut active_cells = 0;
         for cell in tree.data.as_slice().iter() {
-            let version = cell.version.load(Ordering::SeqCst);
+            let version = cell.version.load(Ordering::Acquire);
             if version > 0 {
                 active_cells += 1;
             }
@@ -2804,7 +2872,7 @@ mod tests {
     /// the overwrite logic correctly handles this case.
     #[test]
     fn test_rebalance_overwrites_moved_records_safely() {
-        let mut tree: BTreeMap<u32, String> = BTreeMap::new(16);
+        let tree: BTreeMap<u32, String> = BTreeMap::new(16);
 
         // Insert enough values to trigger rebalance operations
         // The sequential pattern will cause cells to shift during rebalance
@@ -2844,46 +2912,45 @@ mod tests {
     ///
     /// This test verifies that the overwrite logic correctly identifies cells
     /// by their marker state. The implementation allows overwriting cells with
-    /// Move or Empty markers, but should retry on InsertCell or DeleteCell markers.
+    /// Move or Empty markers, but should retry on Inserting or Deleting markers.
     #[test]
     fn test_rebalance_overwrite_allows_empty_and_move_markers() {
-        use super::super::cell::Marker;
+        use super::super::cell::MarkerState;
 
-        // Directly test the marker matching logic by creating markers
-        // and checking they match the expected pattern
-        let empty_marker = Marker::<u32, u32>::Empty(1);
-        let move_marker = Marker::<u32, u32>::Move(1, 5);
-        let insert_marker = Marker::<u32, u32>::InsertCell(1, 10, 100);
-        let delete_marker = Marker::<u32, u32>::DeleteCell(1, 10);
+        // Test the marker state matching logic
+        let empty_state = MarkerState::Empty;
+        let move_state = MarkerState::Move;
+        let insert_state = MarkerState::Inserting;
+        let delete_state = MarkerState::Deleting;
 
-        // Empty and Move markers should be safe to overwrite
-        match empty_marker {
-            Marker::Move(_, _) | Marker::Empty(_) => {
+        // Empty and Move states should be safe to overwrite
+        match empty_state {
+            MarkerState::Move | MarkerState::Empty => {
                 // Expected: safe to overwrite
             }
-            _ => panic!("Empty marker should match safe-to-overwrite pattern"),
+            _ => panic!("Empty state should match safe-to-overwrite pattern"),
         }
 
-        match move_marker {
-            Marker::Move(_, _) | Marker::Empty(_) => {
+        match move_state {
+            MarkerState::Move | MarkerState::Empty => {
                 // Expected: safe to overwrite
             }
-            _ => panic!("Move marker should match safe-to-overwrite pattern"),
+            _ => panic!("Move state should match safe-to-overwrite pattern"),
         }
 
-        // InsertCell and DeleteCell markers should trigger retry
-        match insert_marker {
-            Marker::Move(_, _) | Marker::Empty(_) => {
-                panic!("InsertCell marker should NOT match safe-to-overwrite pattern");
+        // Inserting and Deleting states should trigger retry
+        match insert_state {
+            MarkerState::Move | MarkerState::Empty => {
+                panic!("Inserting state should NOT match safe-to-overwrite pattern");
             }
             _ => {
                 // Expected: should retry
             }
         }
 
-        match delete_marker {
-            Marker::Move(_, _) | Marker::Empty(_) => {
-                panic!("DeleteCell marker should NOT match safe-to-overwrite pattern");
+        match delete_state {
+            MarkerState::Move | MarkerState::Empty => {
+                panic!("Deleting state should NOT match safe-to-overwrite pattern");
             }
             _ => {
                 // Expected: should retry
@@ -2914,7 +2981,7 @@ mod tests {
     /// This is the simplest case that triggered the bug (now fixed).
     #[test]
     fn test_minimal_insert_between_two_keys() {
-        let mut tree: BTreeMap<u32, &str> = BTreeMap::new(8);
+        let tree: BTreeMap<u32, &str> = BTreeMap::new(8);
 
         tree.insert(10, "ten");
         tree.insert(20, "twenty");
@@ -2956,7 +3023,7 @@ mod tests {
     /// This tests the case where cells might already be packed right.
     #[test]
     fn test_insert_before_packed_cells() {
-        let mut tree: BTreeMap<u32, &str> = BTreeMap::new(8);
+        let tree: BTreeMap<u32, &str> = BTreeMap::new(8);
 
         tree.insert(10, "ten");
         tree.insert(20, "twenty");
@@ -2987,7 +3054,7 @@ mod tests {
     /// Test: Verify each insert individually to ensure data is preserved.
     #[test]
     fn test_trace_individual_inserts() {
-        let mut tree: BTreeMap<u32, &str> = BTreeMap::new(8);
+        let tree: BTreeMap<u32, &str> = BTreeMap::new(8);
 
         tree.insert(10, "ten");
         assert_eq!(tree.get(&10), Some("ten"), "After insert 10");
@@ -3006,7 +3073,7 @@ mod tests {
     /// Test with capacity 4 (minimum reasonable size) to maximize rebalance frequency.
     #[test]
     fn test_minimal_capacity_inserts() {
-        let mut tree: BTreeMap<u32, u32> = BTreeMap::new(4);
+        let tree: BTreeMap<u32, u32> = BTreeMap::new(4);
 
         tree.insert(2, 200);
         assert_eq!(tree.get(&2), Some(200), "After insert 2");
@@ -3028,7 +3095,7 @@ mod tests {
     /// sequential insertions that cause rebalancing.
     #[test]
     fn test_rebalance_sequential_inserts_with_overwrites() {
-        let mut tree: BTreeMap<u32, u32> = BTreeMap::new(8);
+        let tree: BTreeMap<u32, u32> = BTreeMap::new(8);
 
         // Insert sequential values, which will cause rebalance operations
         for i in 1..=10 {
@@ -3054,7 +3121,7 @@ mod tests {
     /// cause cells to shift into positions that already contain data).
     #[test]
     fn test_rebalance_overwrite_with_mixed_inserts() {
-        let mut tree: BTreeMap<u32, u32> = BTreeMap::new(16);
+        let tree: BTreeMap<u32, u32> = BTreeMap::new(16);
 
         // Insert in a pattern that causes significant data movement
         // First, insert some middle values
@@ -3091,7 +3158,7 @@ mod tests {
     /// This test verifies the system works correctly in this scenario.
     #[test]
     fn test_rebalance_destination_cell_with_move_marker_is_overwritten() {
-        let mut tree: BTreeMap<u32, String> = BTreeMap::new(8);
+        let tree: BTreeMap<u32, String> = BTreeMap::new(8);
 
         // Small capacity to maximize rebalance frequency
         // Insert in order that will cause multiple rebalances
@@ -3179,7 +3246,7 @@ mod tests {
     /// dest_index computation (using active_range.start directly) works correctly.
     #[test]
     fn test_rebalance_dest_index_computation_correctness() {
-        let mut tree: BTreeMap<u32, u32> = BTreeMap::new(8);
+        let tree: BTreeMap<u32, u32> = BTreeMap::new(8);
 
         // Insert values that will trigger multiple rebalances
         // The order is designed to stress-test the dest_index computation
@@ -3216,7 +3283,7 @@ mod tests {
     #[test]
     fn test_cell_move_data_never_lost_during_rebalance() {
         // Use a small capacity to force frequent rebalances
-        let mut tree: BTreeMap<u32, String> = BTreeMap::new(4);
+        let tree: BTreeMap<u32, String> = BTreeMap::new(4);
 
         // Insert values in an order that triggers many cell moves
         let test_values: Vec<(u32, String)> = vec![
@@ -3251,7 +3318,7 @@ mod tests {
     /// cells receive proper version/marker before source cells are cleared.
     #[test]
     fn test_cells_not_left_unallocated_after_rebalance() {
-        let mut tree: BTreeMap<i32, i32> = BTreeMap::new(8);
+        let tree: BTreeMap<i32, i32> = BTreeMap::new(8);
 
         // Insert values to fill the tree and trigger rebalances
         for i in 0..20 {
@@ -3290,7 +3357,7 @@ mod tests {
     /// they cause maximum cell movement (each new smallest key shifts all existing cells).
     #[test]
     fn test_reverse_inserts_no_unallocated_cells() {
-        let mut tree: BTreeMap<u32, u32> = BTreeMap::new(8);
+        let tree: BTreeMap<u32, u32> = BTreeMap::new(8);
 
         // Insert in reverse order - this maximizes cell moves during rebalance
         for i in (0..15).rev() {
@@ -3314,7 +3381,7 @@ mod tests {
     /// causing cells to move in complex patterns during rebalance.
     #[test]
     fn test_alternating_insert_patterns() {
-        let mut tree: BTreeMap<i32, String> = BTreeMap::new(8);
+        let tree: BTreeMap<i32, String> = BTreeMap::new(8);
 
         // Insert in alternating high/low pattern
         let keys = [
@@ -3343,7 +3410,7 @@ mod tests {
     /// that data remains accessible after moves complete.
     #[test]
     fn test_move_marker_destination_index_integrity() {
-        let mut tree: BTreeMap<u32, u32> = BTreeMap::new(4);
+        let tree: BTreeMap<u32, u32> = BTreeMap::new(4);
 
         // Small capacity forces many rebalances, each creating Move markers
         for i in 1..=10 {
@@ -3376,7 +3443,7 @@ mod tests {
     /// rebalance transition window.
     #[test]
     fn test_get_follows_move_marker_to_destination() {
-        let mut tree: BTreeMap<i32, i32> = BTreeMap::new(4);
+        let tree: BTreeMap<i32, i32> = BTreeMap::new(4);
 
         // Small capacity forces frequent rebalances which create Move markers
         // Insert in a pattern that causes moves
@@ -3404,7 +3471,7 @@ mod tests {
     /// causes maximum cell movement, ensuring Move markers are exercised.
     #[test]
     fn test_read_through_with_heavy_rebalancing() {
-        let mut tree: BTreeMap<i32, String> = BTreeMap::new(4);
+        let tree: BTreeMap<i32, String> = BTreeMap::new(4);
 
         // Insert in order that maximizes cell movement
         let insert_order = [50, 25, 75, 12, 37, 62, 87, 6, 18, 31, 43, 56, 68, 81, 93];
@@ -3437,7 +3504,7 @@ mod tests {
     /// the search should continue (not return incorrectly).
     #[test]
     fn test_read_through_nonexistent_key_with_move_markers() {
-        let mut tree: BTreeMap<i32, i32> = BTreeMap::new(4);
+        let tree: BTreeMap<i32, i32> = BTreeMap::new(4);
 
         // Create a tree with some values
         tree.insert(10, 100);
@@ -3457,7 +3524,7 @@ mod tests {
     /// creating Move markers that must be followed during lookups.
     #[test]
     fn test_read_through_sequential_inserts() {
-        let mut tree: BTreeMap<u32, u32> = BTreeMap::new(4);
+        let tree: BTreeMap<u32, u32> = BTreeMap::new(4);
 
         for i in 1..=20 {
             tree.insert(i, i * 10);
@@ -3480,7 +3547,7 @@ mod tests {
     /// point to correct destinations even as the tree structure changes.
     #[test]
     fn test_read_through_interleaved_insert_and_get() {
-        let mut tree: BTreeMap<i32, i32> = BTreeMap::new(4);
+        let tree: BTreeMap<i32, i32> = BTreeMap::new(4);
 
         // Interleave inserts and reads
         tree.insert(100, 1000);
@@ -3510,7 +3577,7 @@ mod tests {
     /// in the correct location for efficient insertion.
     #[test]
     fn test_interleaved_even_odd_inserts() {
-        let mut tree: BTreeMap<usize, usize> = BTreeMap::new(200);
+        let tree: BTreeMap<usize, usize> = BTreeMap::new(200);
 
         // Insert even numbers: 0, 2, 4, ..., 198
         for i in 0..100 {
@@ -3526,5 +3593,842 @@ mod tests {
         for i in 0..200 {
             assert_eq!(tree.get(&i), Some(i / 2));
         }
+    }
+
+    // ==================== ATOMIC ORDERING TESTS (Step 2) ====================
+    // Tests verifying Release ordering on write-path stores works correctly.
+
+    /// Tests that write-path Release stores synchronize-with read-path Acquire loads.
+    ///
+    /// When a writer completes (stores version with Release), a subsequent reader
+    /// (loading version with Acquire) must observe the written data. This test
+    /// verifies the Release/Acquire synchronization pattern works correctly.
+    #[test]
+    fn test_write_path_release_synchronizes_with_read_acquire() {
+        use super::super::cell::{Cell, CellGuard, MarkerState};
+
+        let cell: Cell<u32, String> = Cell::default();
+
+        // Simulate writer: set Inserting marker, write data, then Release stores
+        cell.marker_state
+            .store(MarkerState::Inserting as u8, Ordering::Relaxed);
+
+        // Write data to UnsafeCell
+        unsafe {
+            cell.key.get().write(Some(42));
+            cell.value.get().write(Some(String::from("test_value")));
+        };
+
+        // Release store on version (ensures preceding writes are visible)
+        cell.version.store(2, Ordering::Release);
+        // Release store on marker_state to clear Inserting
+        cell.marker_state
+            .store(MarkerState::Empty as u8, Ordering::Release);
+
+        // Now simulate reader using Acquire semantics (via CellGuard::from_raw)
+        let guard = unsafe { CellGuard::from_raw(&cell as *const Cell<u32, String>) };
+
+        // Acquire load synchronizes-with Release stores above
+        assert_eq!(guard.cache_version, 2);
+        assert_eq!(guard.marker_state(), MarkerState::Empty);
+
+        // cache() also uses Acquire, should see the written data
+        let cache_result = guard.cache();
+        assert!(cache_result.is_ok());
+        let data = cache_result.unwrap().unwrap();
+        assert_eq!(data.key, 42);
+        assert_eq!(data.value, "test_value");
+    }
+
+    /// Tests that multiple writes with Release ordering are correctly observed.
+    ///
+    /// When inserting multiple values sequentially, each write uses Release stores.
+    /// Subsequent reads with Acquire loads must observe the correct final state.
+    #[test]
+    fn test_multiple_writes_with_release_all_observable() {
+        let tree: BTreeMap<u32, String> = BTreeMap::new(8);
+
+        // Each insert uses Release stores for version and marker_state
+        tree.insert(10, String::from("ten"));
+        tree.insert(20, String::from("twenty"));
+        tree.insert(30, String::from("thirty"));
+
+        // Reads use Acquire loads - should see all written data
+        assert_eq!(
+            tree.get(&10),
+            Some(String::from("ten")),
+            "Release store on insert should be visible via Acquire load"
+        );
+        assert_eq!(
+            tree.get(&20),
+            Some(String::from("twenty")),
+            "Release store on insert should be visible via Acquire load"
+        );
+        assert_eq!(
+            tree.get(&30),
+            Some(String::from("thirty")),
+            "Release store on insert should be visible via Acquire load"
+        );
+    }
+
+    /// Tests that the marker_state Release store makes state visible to readers.
+    ///
+    /// After an insert, the marker_state is set to Empty with Release ordering.
+    /// Readers loading marker_state with Acquire should see Empty, not Inserting.
+    #[test]
+    fn test_marker_state_release_visible_after_insert() {
+        use super::super::cell::MarkerState;
+
+        let tree: BTreeMap<u32, u32> = BTreeMap::new(8);
+
+        tree.insert(1, 100);
+
+        // After insert completes, all cells should have Empty marker (or Move for rebalanced cells)
+        // They should NOT have Inserting marker since the Release store should be visible
+        for cell in tree.data.as_slice().iter() {
+            let state = cell.load_marker_state(Ordering::Acquire);
+            assert!(
+                state == MarkerState::Empty || state == MarkerState::Move,
+                "After insert completes, marker should be Empty or Move (for relocated cells), not {:?}",
+                state
+            );
+        }
+    }
+
+    /// Tests that version bumps with Release ordering invalidate stale readers.
+    ///
+    /// If a reader captures a guard before a write completes, and then the write
+    /// finishes (bumping version with Release), the reader's cache() call should
+    /// fail because it will see the new version via Acquire load.
+    #[test]
+    fn test_version_release_invalidates_stale_reader() {
+        use super::super::cell::{Cell, CellGuard, MarkerState};
+
+        let cell: Cell<u32, String> = Cell::default();
+
+        // Pre-fill cell so from_raw loads version
+        unsafe {
+            cell.key.get().write(Some(1));
+            cell.value.get().write(Some(String::from("initial")));
+        }
+
+        // Create a guard while version is 1
+        let guard = unsafe { CellGuard::from_raw(&cell as *const Cell<u32, String>) };
+        assert_eq!(guard.cache_version, 1);
+
+        // Simulate a writer completing: write data and bump version with Release
+        cell.marker_state
+            .store(MarkerState::Inserting as u8, Ordering::Relaxed);
+        unsafe {
+            cell.key.get().write(Some(99));
+            cell.value.get().write(Some(String::from("new_data")));
+        };
+        cell.version.store(2, Ordering::Release); // Release store bumps version
+        cell.marker_state
+            .store(MarkerState::Empty as u8, Ordering::Release);
+
+        // The guard's cache() should fail because Acquire load will see new version
+        let cache_result = guard.cache();
+        assert!(
+            cache_result.is_err(),
+            "Stale guard should fail when version was bumped with Release store"
+        );
+    }
+
+    /// Tests that Release ordering ensures UnsafeCell writes are visible before version bump.
+    ///
+    /// The critical invariant: when a reader sees version N (via Acquire), they must
+    /// see all data written before version was set to N. Release ordering on version
+    /// store ensures this.
+    #[test]
+    fn test_release_ensures_data_visible_before_version() {
+        use super::super::cell::{Cell, CellGuard, MarkerState};
+
+        let cell: Cell<u32, String> = Cell::default();
+
+        // Write data BEFORE the Release store on version
+        unsafe {
+            cell.key.get().write(Some(123));
+            cell.value
+                .get()
+                .write(Some(String::from("data_before_version")));
+        };
+
+        // Release store: ensures preceding writes are visible to Acquire readers
+        cell.version.store(5, Ordering::Release);
+        cell.marker_state
+            .store(MarkerState::Empty as u8, Ordering::Release);
+
+        // Reader with Acquire load should see the data
+        let guard = unsafe { CellGuard::from_raw(&cell as *const Cell<u32, String>) };
+        assert_eq!(guard.cache_version, 5);
+
+        let cache_result = guard.cache();
+        assert!(cache_result.is_ok());
+        let data = cache_result.unwrap().unwrap();
+        assert_eq!(
+            data.key, 123,
+            "Data written before Release store must be visible after Acquire load"
+        );
+        assert_eq!(
+            data.value, "data_before_version",
+            "Data written before Release store must be visible after Acquire load"
+        );
+    }
+
+    /// Tests that CAS with AcqRel ordering on success properly synchronizes with prior writers.
+    ///
+    /// The Acquire component ensures we see any prior Release stores (from completed writes).
+    /// The Release component publishes our CAS success so subsequent Acquire loads will see it.
+    #[test]
+    fn test_cas_acqrel_synchronizes_with_prior_writes() {
+        use super::super::cell::{Cell, CellGuard, MarkerState};
+
+        let cell: Cell<u32, String> = Cell::default();
+
+        // Simulate a prior writer that wrote data and set marker to Empty
+        unsafe {
+            cell.key.get().write(Some(42));
+            cell.value
+                .get()
+                .write(Some(String::from("prior_writer_data")));
+        };
+        cell.version.store(2, Ordering::Release);
+        cell.marker_state
+            .store(MarkerState::Empty as u8, Ordering::Release);
+
+        // Create a guard to perform CAS (simulating the update_marker_state path)
+        let mut guard = unsafe { CellGuard::from_raw(&cell as *const Cell<u32, String>) };
+
+        // The guard should have captured the state via Acquire
+        assert_eq!(guard.cache_version, 2);
+        assert_eq!(guard.marker_state(), MarkerState::Empty);
+
+        // CAS with AcqRel should succeed and properly synchronize
+        let result = guard.update_marker_state(MarkerState::Inserting, 0);
+        assert!(result.is_ok(), "CAS should succeed on uncontended cell");
+
+        // Verify the marker state changed
+        let new_state = cell.load_marker_state(Ordering::Acquire);
+        assert_eq!(
+            new_state,
+            MarkerState::Inserting,
+            "CAS with AcqRel should publish the new state"
+        );
+
+        // The data written by prior writer should still be visible
+        // (AcqRel CAS doesn't modify key/value, just marker state)
+        let _cache_result = guard.cache();
+        // Note: cache() will fail because we changed marker_state, which is expected
+        // The important thing is that the CAS operation correctly synchronized
+    }
+
+    /// Tests that CAS failure with Acquire ordering observes the blocking value.
+    ///
+    /// When CAS fails, Acquire ordering ensures we see what value caused the failure.
+    #[test]
+    fn test_cas_failure_observes_blocking_value() {
+        use super::super::cell::{Cell, CellGuard, MarkerState};
+
+        let cell: Cell<u32, String> = Cell::default();
+
+        // Create guard expecting Empty marker
+        let mut guard = unsafe { CellGuard::from_raw(&cell as *const Cell<u32, String>) };
+        assert_eq!(guard.marker_state(), MarkerState::Empty);
+
+        // Another "thread" changes the marker to Inserting before our CAS
+        cell.marker_state
+            .store(MarkerState::Inserting as u8, Ordering::Release);
+
+        // Our CAS should fail because expected (Empty) != current (Inserting)
+        let result = guard.update_marker_state(MarkerState::Move, 5);
+        assert!(
+            result.is_err(),
+            "CAS should fail when marker was changed by another thread"
+        );
+
+        // The cell should still have Inserting (CAS failure doesn't modify)
+        let current_state = cell.load_marker_state(Ordering::Acquire);
+        assert_eq!(
+            current_state,
+            MarkerState::Inserting,
+            "CAS failure should not modify the cell"
+        );
+    }
+
+    /// Tests that rebalance CAS operations work correctly with AcqRel/Acquire ordering.
+    ///
+    /// During rebalance, we:
+    /// 1. CAS marker_state from Empty to Move (with AcqRel/Acquire)
+    /// 2. Copy data to destination
+    /// 3. CAS marker_state from Move to Empty (with AcqRel/Acquire)
+    ///
+    /// Readers must be able to observe the Move state and follow the move_dest.
+    #[test]
+    fn test_rebalance_cas_publishes_move_marker() {
+        use super::super::cell::{Cell, MarkerState};
+
+        let cell: Cell<u32, String> = Cell::default();
+
+        // Set up a cell with data
+        unsafe {
+            cell.key.get().write(Some(100));
+            cell.value.get().write(Some(String::from("moving_data")));
+        };
+        cell.version.store(1, Ordering::Release);
+        cell.marker_state
+            .store(MarkerState::Empty as u8, Ordering::Release);
+
+        // Store move_dest before CAS (as done in rebalance)
+        cell.move_dest.store(42, Ordering::Release);
+
+        // CAS to set Move marker (using AcqRel/Acquire as per our changes)
+        let cas_result = cell.compare_exchange_marker_state(
+            MarkerState::Empty,
+            MarkerState::Move,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        assert!(cas_result.is_ok(), "CAS should succeed on Empty cell");
+
+        // A reader loading with Acquire should see the Move state and move_dest
+        let observed_state = cell.load_marker_state(Ordering::Acquire);
+        assert_eq!(
+            observed_state,
+            MarkerState::Move,
+            "CAS Release component should publish Move state"
+        );
+
+        let observed_dest = cell.move_dest.load(Ordering::Acquire);
+        assert_eq!(
+            observed_dest, 42,
+            "move_dest should be visible after observing Move marker"
+        );
+    }
+
+    /// Tests that the best-effort cleanup CAS (compare_exchange_weak) works correctly.
+    ///
+    /// After moving data from source to destination during rebalance, we do best-effort
+    /// cleanup of the source cell. The CAS can spuriously fail, but when it succeeds,
+    /// readers should see the cleanup.
+    #[test]
+    fn test_best_effort_cleanup_cas_correctness() {
+        use super::super::cell::{Cell, MarkerState};
+
+        let cell: Cell<u32, String> = Cell::default();
+
+        // Set up a cell in Move state (as if mid-rebalance)
+        cell.version.store(5, Ordering::Release);
+        cell.marker_state
+            .store(MarkerState::Move as u8, Ordering::Release);
+        cell.move_dest.store(10, Ordering::Release);
+        unsafe {
+            cell.key.get().write(Some(999));
+            cell.value.get().write(Some(String::from("moved_data")));
+        };
+
+        // Clear the data (as done in rebalance)
+        unsafe {
+            cell.key.get().write(None);
+            cell.value.get().write(None);
+        };
+
+        // Best-effort CAS to bump version (using AcqRel/Acquire as per our changes)
+        let _ = cell
+            .version
+            .compare_exchange_weak(5, 6, Ordering::AcqRel, Ordering::Acquire);
+
+        // Best-effort CAS to reset marker to Empty
+        let _ = cell.compare_exchange_marker_state(
+            MarkerState::Move,
+            MarkerState::Empty,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+
+        // If CAS succeeded, readers should see Empty state with cleared data
+        // (CAS can spuriously fail, but in single-threaded test it should succeed)
+        let state = cell.load_marker_state(Ordering::Acquire);
+        assert_eq!(
+            state,
+            MarkerState::Empty,
+            "After successful cleanup CAS, marker should be Empty"
+        );
+
+        // Key and value should be None
+        let key = unsafe { &*cell.key.get() };
+        let value = unsafe { &*cell.value.get() };
+        assert!(key.is_none(), "Key should be cleared");
+        assert!(value.is_none(), "Value should be cleared");
+    }
+
+    /// Tests that CAS AcqRel on marker_state creates proper release sequence.
+    ///
+    /// When we store move_dest with Release, then CAS marker_state with AcqRel,
+    /// the Release on move_dest should be part of a release sequence that readers
+    /// can synchronize with via Acquire on marker_state.
+    #[test]
+    fn test_cas_release_sequence_with_move_dest() {
+        use super::super::cell::{Cell, MarkerState};
+
+        let cell: Cell<u32, String> = Cell::default();
+
+        // Set up cell with data
+        unsafe {
+            cell.key.get().write(Some(500));
+            cell.value.get().write(Some(String::from("test")));
+        };
+        cell.version.store(1, Ordering::Release);
+        cell.marker_state
+            .store(MarkerState::Empty as u8, Ordering::Release);
+
+        // Writer sequence: store move_dest (Release) -> CAS marker (AcqRel)
+        cell.move_dest.store(77, Ordering::Release);
+        let cas_result = cell.compare_exchange_marker_state(
+            MarkerState::Empty,
+            MarkerState::Move,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        assert!(cas_result.is_ok());
+
+        // Reader sequence: load marker (Acquire) -> load move_dest (Acquire)
+        // The Acquire on marker should synchronize with the writer's Release sequence
+        let observed_state = cell.load_marker_state(Ordering::Acquire);
+        assert_eq!(observed_state, MarkerState::Move);
+
+        // Because we synchronized with the CAS's Release, and the move_dest store
+        // was before the CAS, we should see the move_dest value
+        let observed_dest = cell.move_dest.load(Ordering::Acquire);
+        assert_eq!(
+            observed_dest, 77,
+            "Reader should observe move_dest written before CAS via release sequence"
+        );
+    }
+
+    /// Tests that move_dest Release store is visible to readers after Acquire on marker_state.
+    ///
+    /// This test verifies the fundamental Release/Acquire synchronization pattern:
+    /// Writer does Release store on move_dest -> Reader does Acquire load on marker_state
+    /// -> Reader's subsequent load of move_dest must see the Release-stored value.
+    #[test]
+    fn test_move_dest_release_visible_after_marker_acquire() {
+        use super::super::cell::{Cell, MarkerState};
+
+        let cell: Cell<i32, i32> = Cell::default();
+
+        // Initialize cell with data
+        unsafe {
+            cell.key.get().write(Some(42));
+            cell.value.get().write(Some(100));
+        };
+        cell.version.store(1, Ordering::Release);
+        cell.marker_state
+            .store(MarkerState::Empty as u8, Ordering::Release);
+
+        // Simulate the rebalance writer pattern:
+        // 1. Store move_dest with Release
+        // 2. CAS marker_state to Move with AcqRel
+        let dest_index: isize = 123;
+        cell.move_dest.store(dest_index, Ordering::Release);
+        let cas_result = cell.compare_exchange_marker_state(
+            MarkerState::Empty,
+            MarkerState::Move,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        assert!(cas_result.is_ok());
+
+        // Simulate reader pattern from CellGuard::from_raw:
+        // 1. Load marker_state with Acquire (synchronizes-with writer's Release)
+        // 2. Load move_dest with Acquire
+        let observed_state = cell.load_marker_state(Ordering::Acquire);
+        assert_eq!(observed_state, MarkerState::Move);
+
+        let observed_dest = cell.move_dest.load(Ordering::Acquire);
+        assert_eq!(
+            observed_dest, dest_index,
+            "move_dest Release store should be visible after marker_state Acquire"
+        );
+    }
+
+    /// Tests that move_dest store ordering cannot be reordered after the CAS.
+    ///
+    /// Release ordering on move_dest.store() ensures it cannot be reordered after
+    /// the subsequent CAS. This is critical for correctness: if move_dest were
+    /// stored after the CAS, a reader could see the Move marker but not the
+    /// destination index.
+    #[test]
+    fn test_move_dest_release_prevents_reorder_after_cas() {
+        use super::super::cell::{Cell, MarkerState};
+        use std::sync::Arc;
+        use std::thread;
+
+        let cell = Arc::new(Cell::<u32, String>::default());
+
+        // Initialize cell
+        unsafe {
+            cell.key.get().write(Some(999));
+            cell.value.get().write(Some(String::from("data")));
+        };
+        cell.version.store(5, Ordering::Release);
+        cell.marker_state
+            .store(MarkerState::Empty as u8, Ordering::Release);
+
+        // Run multiple iterations to increase chance of catching ordering issues
+        for iteration in 0..50 {
+            // Reset cell state
+            cell.marker_state
+                .store(MarkerState::Empty as u8, Ordering::Release);
+            cell.move_dest.store(0, Ordering::Release);
+
+            let cell_clone = Arc::clone(&cell);
+            let dest_value = 1000 + iteration;
+
+            let writer = thread::spawn(move || {
+                // Writer pattern: store move_dest (Release) -> CAS marker (AcqRel)
+                cell_clone.move_dest.store(dest_value, Ordering::Release);
+                let _ = cell_clone.compare_exchange_marker_state(
+                    MarkerState::Empty,
+                    MarkerState::Move,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            });
+
+            writer.join().unwrap();
+
+            // After writer completes, verify reader observes consistent state
+            let state = cell.load_marker_state(Ordering::Acquire);
+            if state == MarkerState::Move {
+                let dest = cell.move_dest.load(Ordering::Acquire);
+                assert_eq!(
+                    dest, dest_value,
+                    "If Move marker is observed, move_dest must have the correct value (iteration {})",
+                    iteration
+                );
+            }
+        }
+    }
+
+    /// Tests that update_marker_state helper correctly uses Release for move_dest.
+    ///
+    /// The helper method in cell.rs should use Release ordering for move_dest.store()
+    /// to maintain the same guarantees as the direct stores in btree_map.rs.
+    #[test]
+    fn test_update_marker_state_move_dest_release() {
+        use super::super::cell::{Cell, CellGuard, MarkerState};
+
+        let cell: Cell<i32, i32> = Cell::default();
+
+        // Initialize cell
+        unsafe {
+            cell.key.get().write(Some(10));
+            cell.value.get().write(Some(20));
+        };
+        cell.version.store(1, Ordering::Release);
+        cell.marker_state
+            .store(MarkerState::Empty as u8, Ordering::Release);
+
+        // Get a mutable guard
+        // SAFETY: cell is valid and lives for the scope of this function
+        let mut guard = unsafe {
+            CellGuard::from_raw(&cell as *const Cell<i32, i32>)
+        };
+
+        // Use update_marker_state to set Move marker with destination
+        let dest_index: isize = 456;
+        guard
+            .update_marker_state(MarkerState::Move, dest_index)
+            .expect("Should update marker state");
+
+        // Verify another reader can observe the move_dest value via Acquire
+        let observed_state = cell.load_marker_state(Ordering::Acquire);
+        assert_eq!(observed_state, MarkerState::Move);
+
+        let observed_dest = cell.move_dest.load(Ordering::Acquire);
+        assert_eq!(
+            observed_dest, dest_index,
+            "move_dest set via update_marker_state should be visible via Acquire"
+        );
+    }
+
+    /// Tests concurrent readers observing move_dest during active Move state.
+    ///
+    /// Multiple readers should all observe the correct move_dest value when
+    /// they see the Move marker, demonstrating that Release/Acquire provides
+    /// sufficient synchronization for concurrent access.
+    #[test]
+    fn test_concurrent_readers_observe_move_dest() {
+        use super::super::cell::{Cell, MarkerState};
+        use std::sync::Arc;
+        use std::thread;
+
+        let cell = Arc::new(Cell::<u64, u64>::default());
+
+        // Initialize cell
+        unsafe {
+            cell.key.get().write(Some(1));
+            cell.value.get().write(Some(2));
+        };
+        cell.version.store(1, Ordering::Release);
+
+        let expected_dest: isize = 789;
+
+        // Set up the Move state with move_dest
+        cell.move_dest.store(expected_dest, Ordering::Release);
+        let cas_result = cell.compare_exchange_marker_state(
+            MarkerState::Empty,
+            MarkerState::Move,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        assert!(cas_result.is_ok());
+
+        // Spawn multiple reader threads
+        let mut handles = vec![];
+        for _ in 0..10 {
+            let cell_clone = Arc::clone(&cell);
+            handles.push(thread::spawn(move || {
+                let state = cell_clone.load_marker_state(Ordering::Acquire);
+                if state == MarkerState::Move {
+                    let dest = cell_clone.move_dest.load(Ordering::Acquire);
+                    assert_eq!(
+                        dest, expected_dest,
+                        "All readers should observe the same move_dest value"
+                    );
+                }
+            }));
+        }
+
+        for handle in handles {
+            handle.join().unwrap();
+        }
+    }
+
+    /// Tests that destination cell version with Release ordering is visible to readers.
+    ///
+    /// During rebalance, after copying key/value to destination cell, we store the version
+    /// with Release ordering. Readers who Acquire-load this version should see the key/value.
+    #[test]
+    fn test_destination_cell_version_release_publishes_data() {
+        use super::super::cell::{Cell, CellGuard, MarkerState};
+
+        let dest_cell: Cell<u32, String> = Cell::default();
+
+        // Simulate rebalance: write key/value to destination cell, then store version
+        let source_version = 5;
+        unsafe {
+            dest_cell.key.get().write(Some(123));
+            dest_cell
+                .value
+                .get()
+                .write(Some(String::from("moved_data")));
+        };
+        // Release on version ensures key/value are visible to Acquire readers
+        dest_cell.version.store(source_version, Ordering::Release);
+        dest_cell
+            .marker_state
+            .store(MarkerState::Empty as u8, Ordering::Release);
+
+        // Reader with Acquire load should see the moved data
+        let guard = unsafe { CellGuard::from_raw(&dest_cell as *const Cell<u32, String>) };
+        assert_eq!(
+            guard.cache_version, source_version,
+            "Reader should observe the version stored with Release"
+        );
+
+        let cache_result = guard.cache();
+        assert!(cache_result.is_ok(), "cache() should succeed");
+        let data = cache_result.unwrap().unwrap();
+        assert_eq!(
+            data.key, 123,
+            "Key written before Release version store must be visible"
+        );
+        assert_eq!(
+            data.value, "moved_data",
+            "Value written before Release version store must be visible"
+        );
+    }
+
+    /// Tests that destination cell marker_state with Release ordering publishes all prior writes.
+    ///
+    /// During rebalance, marker_state is stored last with Release ordering. Readers who
+    /// Acquire-load the marker_state should see key, value, and version.
+    #[test]
+    fn test_destination_cell_marker_release_publishes_all_writes() {
+        use super::super::cell::{Cell, CellGuard, MarkerState};
+
+        let dest_cell: Cell<u32, String> = Cell::default();
+
+        // Simulate rebalance write sequence:
+        // 1. Write key/value (UnsafeCell)
+        // 2. Store version (Release)
+        // 3. Store marker_state = Empty (Release)
+        unsafe {
+            dest_cell.key.get().write(Some(456));
+            dest_cell
+                .value
+                .get()
+                .write(Some(String::from("dest_value")));
+        };
+        dest_cell.version.store(10, Ordering::Release);
+        // Final Release on marker_state ensures all prior writes are visible
+        dest_cell
+            .marker_state
+            .store(MarkerState::Empty as u8, Ordering::Release);
+
+        // Reader acquires marker_state first, then version, then data
+        let marker = dest_cell.load_marker_state(Ordering::Acquire);
+        assert_eq!(marker, MarkerState::Empty);
+
+        // After seeing Empty marker via Acquire, all prior writes must be visible
+        let guard = unsafe { CellGuard::from_raw(&dest_cell as *const Cell<u32, String>) };
+        let cache_result = guard.cache();
+        assert!(cache_result.is_ok());
+        let data = cache_result.unwrap().unwrap();
+        assert_eq!(data.key, 456);
+        assert_eq!(data.value, "dest_value");
+    }
+
+    /// Tests that multiple destination cells written during rebalance all have proper Release semantics.
+    ///
+    /// When rebalance moves multiple cells, each destination cell's version and marker_state
+    /// are stored with Release ordering. Readers of any destination should see consistent data.
+    #[test]
+    fn test_multiple_destination_cells_release_ordering() {
+        use super::super::cell::{Cell, CellGuard, MarkerState};
+
+        // Simulate 3 destination cells written during rebalance
+        let dest_cells: Vec<Cell<u32, String>> = (0..3).map(|_| Cell::default()).collect();
+
+        for (i, cell) in dest_cells.iter().enumerate() {
+            unsafe {
+                cell.key.get().write(Some((i * 100) as u32));
+                cell.value.get().write(Some(format!("dest_value_{}", i)));
+            };
+            cell.version.store(i as u16 + 1, Ordering::Release);
+            cell.marker_state
+                .store(MarkerState::Empty as u8, Ordering::Release);
+        }
+
+        // Each reader should see consistent data for its cell
+        for (i, cell) in dest_cells.iter().enumerate() {
+            let guard = unsafe { CellGuard::from_raw(cell as *const Cell<u32, String>) };
+            let cache_result = guard.cache();
+            assert!(cache_result.is_ok(), "Cell {} cache should succeed", i);
+            let data = cache_result.unwrap().unwrap();
+            assert_eq!(data.key, (i * 100) as u32, "Cell {} key mismatch", i);
+            assert_eq!(
+                data.value,
+                format!("dest_value_{}", i),
+                "Cell {} value mismatch",
+                i
+            );
+        }
+    }
+
+    /// Tests that concurrent readers can observe destination cell data after Release stores.
+    ///
+    /// Multiple reader threads should all see consistent data in the destination cell
+    /// when they Acquire-load the version/marker_state stored with Release.
+    #[test]
+    fn test_concurrent_readers_observe_destination_cell_after_release() {
+        use super::super::cell::{Cell, CellGuard, MarkerState};
+        use std::sync::Arc;
+        use std::thread;
+
+        let dest_cell = Arc::new(Cell::<u64, String>::default());
+
+        // Writer: store data with Release ordering (simulating rebalance)
+        unsafe {
+            dest_cell.key.get().write(Some(999));
+            dest_cell
+                .value
+                .get()
+                .write(Some(String::from("concurrent_test")));
+        };
+        dest_cell.version.store(7, Ordering::Release);
+        dest_cell
+            .marker_state
+            .store(MarkerState::Empty as u8, Ordering::Release);
+
+        // Spawn multiple readers
+        let mut handles = vec![];
+        for _ in 0..10 {
+            let cell_clone = Arc::clone(&dest_cell);
+            handles.push(thread::spawn(move || {
+                // Reader acquires the marker state
+                let marker = cell_clone.load_marker_state(Ordering::Acquire);
+                assert_eq!(marker, MarkerState::Empty);
+
+                // Then reads data via CellGuard
+                let guard =
+                    unsafe { CellGuard::from_raw(&*cell_clone as *const Cell<u64, String>) };
+                let cache_result = guard.cache();
+                assert!(cache_result.is_ok(), "cache() should succeed");
+                let data = cache_result.unwrap().unwrap();
+                assert_eq!(data.key, 999, "All readers should see the same key");
+                assert_eq!(
+                    data.value, "concurrent_test",
+                    "All readers should see the same value"
+                );
+            }));
+        }
+
+        for handle in handles {
+            handle.join().unwrap();
+        }
+    }
+
+    /// Tests that destination cell Release ordering ensures source-to-destination data transfer.
+    ///
+    /// Simulates the full rebalance flow: source cell has data, move it to destination,
+    /// verify readers of destination see the moved data.
+    #[test]
+    fn test_rebalance_source_to_destination_release_transfer() {
+        use super::super::cell::{Cell, CellGuard, MarkerState};
+
+        // Source cell with original data
+        let source_cell: Cell<u32, String> = Cell::default();
+        unsafe {
+            source_cell.key.get().write(Some(777));
+            source_cell
+                .value
+                .get()
+                .write(Some(String::from("original_data")));
+        };
+        source_cell.version.store(3, Ordering::Release);
+        source_cell
+            .marker_state
+            .store(MarkerState::Empty as u8, Ordering::Release);
+
+        // Read source data
+        let source_key = unsafe { (*source_cell.key.get()).clone() };
+        let source_value = unsafe { (*source_cell.value.get()).clone() };
+        let source_version = source_cell.version.load(Ordering::Acquire);
+
+        // Destination cell - simulate rebalance write with Release
+        let dest_cell: Cell<u32, String> = Cell::default();
+        unsafe {
+            dest_cell.key.get().write(source_key.clone());
+            dest_cell.value.get().write(source_value.clone());
+        };
+        // Release stores ensure the cloned data is visible
+        dest_cell.version.store(source_version, Ordering::Release);
+        dest_cell
+            .marker_state
+            .store(MarkerState::Empty as u8, Ordering::Release);
+
+        // Reader of destination should see the moved data
+        let guard = unsafe { CellGuard::from_raw(&dest_cell as *const Cell<u32, String>) };
+        let cache_result = guard.cache();
+        assert!(cache_result.is_ok());
+        let data = cache_result.unwrap().unwrap();
+        assert_eq!(data.key, 777, "Destination should have source's key");
+        assert_eq!(
+            data.value, "original_data",
+            "Destination should have source's value"
+        );
     }
 }

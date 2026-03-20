@@ -31,7 +31,7 @@ fn bench_point_lookup(c: &mut Criterion) {
     for &size in SIZES {
         // Pre-populate both maps
         let mut std_map = BTreeMap::new();
-        let mut co_map = COBTreeMap::new(size);
+        let co_map = COBTreeMap::new(size);
 
         for i in 0..size {
             std_map.insert(i, i);
@@ -69,7 +69,7 @@ fn bench_sequential_insert(c: &mut Criterion) {
 
         group.bench_with_input(BenchmarkId::new("COBTree", size), &size, |b, &size| {
             b.iter(|| {
-                let mut map = COBTreeMap::new(size);
+                let map = COBTreeMap::new(size);
                 for i in 0..size {
                     map.insert(i, black_box(i));
                 }
@@ -100,7 +100,7 @@ fn bench_random_insert(c: &mut Criterion) {
 
         group.bench_with_input(BenchmarkId::new("COBTree", size), &size, |b, &size| {
             b.iter(|| {
-                let mut map = COBTreeMap::new(size);
+                let map = COBTreeMap::new(size);
                 let mut rng = SimpleRng::new(12345);
                 for _ in 0..size {
                     let key = rng.next_usize(size * 10); // sparse keys
@@ -135,7 +135,7 @@ fn bench_strided_access(c: &mut Criterion) {
 
     // Pre-populate
     let mut std_map = BTreeMap::new();
-    let mut co_map = COBTreeMap::new(size);
+    let co_map = COBTreeMap::new(size);
 
     for i in 0..size {
         std_map.insert(i, i);
@@ -176,7 +176,7 @@ fn bench_mixed_workload(c: &mut Criterion) {
     for &size in &[500usize, 1_000, 2_000] {
         // Pre-populate with half the keys
         let mut std_map = BTreeMap::new();
-        let mut co_map = COBTreeMap::new(size);
+        let co_map = COBTreeMap::new(size);
 
         for i in 0..(size / 2) {
             std_map.insert(i, i);
@@ -223,14 +223,14 @@ fn bench_mixed_workload(c: &mut Criterion) {
 /// Benchmark bulk loading followed by lookups - common initialization pattern.
 fn bench_bulk_load_then_query(c: &mut Criterion) {
     let mut group = c.benchmark_group("Bulk Load + Query");
-    let size: usize = 50_000;
-    let queries = 10_000usize;
+    let size: usize = 5_000;
+    let queries = 1_000usize;
 
     group.throughput(Throughput::Elements((size + queries) as u64));
 
     group.bench_function("COBTree", |b| {
         b.iter(|| {
-            let mut map = COBTreeMap::new(size);
+            let map = COBTreeMap::new(size);
             // Bulk load
             for i in 0..size {
                 map.insert(i, i);

@@ -25,7 +25,7 @@ fn main() {
 
 fn benchmark_sequential_insert() {
     print!("Sequential insert ({} elements)... ", NUM_ELEMENTS);
-    let mut tree = BTreeMap::new(16);
+    let tree = BTreeMap::new(16);
 
     let start = Instant::now();
     for i in 0..NUM_ELEMENTS {
@@ -42,7 +42,7 @@ fn benchmark_sequential_insert() {
 
 fn benchmark_random_insert() {
     print!("Random insert ({} elements)... ", NUM_ELEMENTS);
-    let mut tree = BTreeMap::new(16);
+    let tree = BTreeMap::new(16);
 
     // Generate pseudo-random keys using simple LCG
     let mut rng_state: u64 = 12345;
@@ -68,7 +68,7 @@ fn benchmark_random_insert() {
 
 fn benchmark_lookups() {
     // First, build the tree
-    let mut tree = BTreeMap::new(16);
+    let tree = BTreeMap::new(16);
     for i in 0..NUM_ELEMENTS {
         tree.insert(i as u64, i);
     }
@@ -118,7 +118,7 @@ fn benchmark_lookups() {
 
 fn benchmark_mixed_operations() {
     print!("Mixed insert/lookup ({} operations)... ", NUM_ELEMENTS);
-    let mut tree = BTreeMap::new(16);
+    let tree = BTreeMap::new(16);
 
     let start = Instant::now();
     for i in 0..NUM_ELEMENTS {
@@ -134,7 +134,7 @@ fn benchmark_mixed_operations() {
 }
 
 fn benchmark_iteration() {
-    let mut tree = BTreeMap::new(16);
+    let tree = BTreeMap::new(16);
     for i in 0..NUM_ELEMENTS {
         tree.insert(i as u64, i);
     }

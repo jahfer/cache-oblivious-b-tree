@@ -104,8 +104,6 @@ pub use cache_oblivious::BTreeMap;
 #[cfg(test)]
 mod tests {
     use crate::BTreeMap;
-    use std::thread;
-    use std::time;
 
     #[test]
     fn find_missing() {
@@ -115,7 +113,7 @@ mod tests {
 
     #[test]
     fn add_existing() {
-        let mut tree = BTreeMap::<u8, String>::new(3);
+        let tree = BTreeMap::<u8, String>::new(3);
         tree.insert(5, String::from("Test"));
         assert_eq!(tree.get(&5), Some(String::from("Test")));
         tree.insert(5, String::from("Double"));
@@ -124,7 +122,7 @@ mod tests {
 
     #[test]
     fn add_ordered_values() {
-        let mut tree = BTreeMap::<u8, String>::new(3);
+        let tree = BTreeMap::<u8, String>::new(3);
         tree.insert(3, String::from("Hello"));
         tree.insert(8, String::from("World"));
         tree.insert(12, String::from("!"));
@@ -136,7 +134,7 @@ mod tests {
 
     #[test]
     fn add_unordered_values() {
-        let mut tree = BTreeMap::<u8, String>::new(16);
+        let tree = BTreeMap::<u8, String>::new(16);
         tree.insert(5, String::from("Hello"));
         tree.insert(3, String::from("World"));
         tree.insert(2, String::from("!"));
@@ -149,7 +147,7 @@ mod tests {
 
     #[test]
     fn add_100_values() {
-        let mut tree = BTreeMap::<u8, u8>::new(100);
+        let tree = BTreeMap::<u8, u8>::new(100);
         for i in 1..100u8 {
             tree.insert(i, i + 1);
         }

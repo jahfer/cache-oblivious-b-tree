@@ -52,7 +52,24 @@ impl<T> PackedMemoryArray<T> {
     pub fn new(cells: Box<[T]>, capacity: usize) -> PackedMemoryArray<T> {
         let active_range = Self::compute_active_range(&cells);
         let density_scale = Self::compute_density_range(cells.len() as f32);
-        let config = Config { density_scale };
+        let fast_density_scale = density_scale
+            .iter()
+            .map(|d| {
+                let min = d.range.start();
+                let max = d.range.end();
+                FastDensity {
+                    max_item_count: d.max_item_count,
+                    min_numer: *min.numer(),
+                    min_denom: *min.denom(),
+                    max_numer: *max.numer(),
+                    max_denom: *max.denom(),
+                }
+            })
+            .collect();
+        let config = Config {
+            density_scale,
+            fast_density_scale,
+        };
 
         PackedMemoryArray {
             cells: Box::into_pin(cells),
@@ -237,6 +254,21 @@ impl<'a, T> Iterator for Iter<'a, T> {
 /// Configuration for density bounds at each level of the PMA.
 pub struct Config {
     pub density_scale: Vec<Density>,
+    /// Pre-computed integer density bounds for fast cross-multiplication checks.
+    /// Avoids Rational arithmetic in the hot loop.
+    pub fast_density_scale: Vec<FastDensity>,
+}
+
+/// Fast integer-based density bounds, avoiding Rational/GCD computation.
+/// A density check `numer/count ∈ [min_numer/min_denom, max_numer/max_denom]`
+/// becomes `numer * min_denom >= min_numer * count && numer * max_denom <= max_numer * count`.
+#[derive(Debug, Clone)]
+pub struct FastDensity {
+    pub max_item_count: usize,
+    pub min_numer: isize,
+    pub min_denom: isize,
+    pub max_numer: isize,
+    pub max_denom: isize,
 }
 
 /// Density bounds for a specific range size.
