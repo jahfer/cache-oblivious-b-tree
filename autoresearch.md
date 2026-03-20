@@ -57,7 +57,7 @@ across all operations.
 - PMA density invariants must be preserved
 
 ## What's Been Tried
-### Wins (total -69% from 438ms → 136ms)
+### Wins (total -74% from 438ms → 115ms)
 1. **SeqCst→Acquire in from_raw** + **lazy move_dest load** (-1.9%): Reduced atomic ordering cost and skipped unnecessary move_dest load for non-Move cells.
 2. **Remove Box<dyn Error> from from_raw/update_marker_state** (-7.2%): Eliminated heap allocation on error paths. Huge impact on lookups (-19%).
 3. **Remove OnceCell from CellGuard** (-5.8%): cache() returns owned data directly, eliminating double-clone.
@@ -75,7 +75,9 @@ across all operations.
 15. **Relaxed ordering for from_raw loads** (-3.1%): Version/marker loads can be Relaxed since compare_key/clone_value do Acquire validation.
 16. **Remove dead marker field from CellData** (cleanup): Removed unused Marker construction from cache().
 
-### Dead Ends
+17. **Deferred marker check in get()** (-3.6%): Compare key FIRST, only check marker state on Equal/Greater. Non-matching cells skip the Acquire atomic load.
+18. **Raw-pointer insert scan** (-11.9%): Same optimization as get() — bypass CellGuard for empty/non-matching cells.
+19. **Raw-pointer density scan in rebalance** (marginal): Bypass CellGuard for is_empty check during density scan.
 - VecDeque→Vec in rebalance: no improvement.
 - Direct ilog2 density lookup: no improvement.
 - Stack-allocate blocks_to_update: no improvement.

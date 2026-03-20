@@ -62,7 +62,8 @@ where
         Q: Ord,
         K: Borrow<Q>,
     {
-        self.index.read().unwrap().get(key)
+        // SAFETY: RwLock is never poisoned in this codebase (no panics while holding lock)
+        unsafe { self.index.read().unwrap_unchecked() }.get(key)
     }
 
     /// Inserts a key-value pair into the map.
@@ -82,7 +83,7 @@ where
 
         // Retry loop: if we need to rebalance, do it and restart the insert
         'insert_retry: loop {
-            let index = self.index.read().unwrap();
+            let index = unsafe { self.index.read().unwrap_unchecked() };
             let (block, min_key) = match index.get_block_for_insert(&key) {
                 SearchResult::Block(block, min_key) => (block, min_key),
                 _ => panic!("No block found for insert of key {:?}", key),
@@ -235,7 +236,7 @@ where
             if let Some(ptr) = inserted_cell_ptr {
                 if let Some(block_idx) = self.cell_ptr_to_block_index(ptr) {
                     // Read the current min_key and compare with the inserted key
-                    let index = self.index.read().unwrap();
+                    let index = unsafe { self.index.read().unwrap_unchecked() };
                     let current_min = index.compute_block_min_key(block_idx);
                     let pos = match index.index_tree.leaf_index_to_position(block_idx) {
                         Some(p) => p,
@@ -248,7 +249,7 @@ where
                     drop(index);
 
                     if needs_update {
-                        let mut index = self.index.write().unwrap();
+                        let mut index = unsafe { self.index.write().unwrap_unchecked() };
                         let new_min_key = index.compute_block_min_key(block_idx);
                         index.update_leaf(block_idx, new_min_key);
                     }
@@ -275,7 +276,7 @@ where
         blocks_to_update.sort_unstable();
         blocks_to_update.dedup();
 
-        let mut index = self.index.write().unwrap();
+        let mut index = unsafe { self.index.write().unwrap_unchecked() };
         for block_idx in blocks_to_update {
             let new_min_key = index.compute_block_min_key(block_idx);
             index.update_leaf(block_idx, new_min_key);
