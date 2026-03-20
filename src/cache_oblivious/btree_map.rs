@@ -1126,11 +1126,9 @@ where
                     .and_then(|k| Some(Key::Value(k.clone())))
                     .unwrap_or(Key::Supremum);
 
-                let length = leaf_mem.len();
                 let ptr = leaf_mem as *const [Cell<K, V>] as *const Cell<K, V>;
                 let block = Block {
                     cell_slice_ptr: ptr,
-                    length,
                 };
                 *leaf = Node::Leaf(min_key, block);
             }
@@ -1345,7 +1343,6 @@ enum SearchResult<'a, K: Clone + Ord, V: Clone> {
 
 struct Block<K: Clone, V: Clone> {
     cell_slice_ptr: *const Cell<K, V>,
-    length: usize,
 }
 
 unsafe impl<K: Clone, V: Clone> Send for Block<K, V> {}
@@ -1967,7 +1964,6 @@ mod tests {
                 Key::Supremum,
                 Block {
                     cell_slice_ptr: std::ptr::null(),
-                    length: 0,
                 },
             );
         }
@@ -2027,7 +2023,6 @@ mod tests {
                 Key::Supremum,
                 Block {
                     cell_slice_ptr: std::ptr::null(),
-                    length: 0,
                 },
             );
         }
@@ -2065,7 +2060,6 @@ mod tests {
                 Key::Value(50),
                 Block {
                     cell_slice_ptr: std::ptr::null(),
-                    length: 0,
                 },
             );
         }
@@ -2121,28 +2115,24 @@ mod tests {
                 Key::Value(10),
                 Block {
                     cell_slice_ptr: std::ptr::null(),
-                    length: 0,
                 },
             ), // leaf 0
             Node::Leaf(
                 Key::Value(20),
                 Block {
                     cell_slice_ptr: std::ptr::null(),
-                    length: 0,
                 },
             ), // leaf 1
             Node::Leaf(
                 Key::Value(30),
                 Block {
                     cell_slice_ptr: std::ptr::null(),
-                    length: 0,
                 },
             ), // leaf 2
             Node::Leaf(
                 Key::Value(40),
                 Block {
                     cell_slice_ptr: std::ptr::null(),
-                    length: 0,
                 },
             ), // leaf 3
         ];
@@ -2198,7 +2188,6 @@ mod tests {
                 Key::Supremum,
                 Block {
                     cell_slice_ptr: std::ptr::null(),
-                    length: 0,
                 },
             );
         }
