@@ -1,12 +1,9 @@
 use std::borrow::Borrow;
 use std::collections::VecDeque;
-use std::convert::TryInto;
 use std::fmt::{self, Debug};
 use std::ops::Range;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
-
-use num_rational::{Ratio, Rational};
 
 use super::cell::{Cell, CellGuard, CellIterator, Key, MarkerState};
 use super::packed_memory_array::PackedMemoryArray;
@@ -334,10 +331,7 @@ where
                     cells_to_move.len()
                 };
 
-                let current_density =
-                    Rational::new(numer.try_into().unwrap(), count.try_into().unwrap());
-
-                if self.within_density_threshold(count, current_density) {
+                if self.within_density_threshold(count, numer, count) {
                     break;
                 }
 
@@ -601,16 +595,24 @@ where
         }
     }
 
-    fn within_density_threshold(&self, num_items: usize, current_density: Ratio<isize>) -> bool {
+    fn within_density_threshold(&self, num_items: usize, numer: usize, count: usize) -> bool {
         let density = self
             .data
             .config
-            .density_scale
+            .fast_density_scale
             .iter()
             .find(|d| d.max_item_count >= num_items)
             .unwrap();
 
-        density.range.contains(&current_density)
+        // Check: numer/count >= min_numer/min_denom
+        //    ↔   numer * min_denom >= min_numer * count
+        let n = numer as isize;
+        let c = count as isize;
+        let above_min = n * density.min_denom >= density.min_numer * c;
+        // Check: numer/count <= max_numer/max_denom
+        //    ↔   numer * max_denom <= max_numer * count
+        let below_max = n * density.max_denom <= density.max_numer * c;
+        above_min && below_max
     }
 }
 
