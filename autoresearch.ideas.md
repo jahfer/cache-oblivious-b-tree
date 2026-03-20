@@ -1,20 +1,20 @@
 # Autoresearch Ideas
 
 ## Known benchmark limitation:
-The manual_benchmark creates trees with capacity=16 (PMA of 256 cells, 128 active). For 1M elements, only ~128 are actually stored. Most insert attempts scan the full active range without finding a slot and bail out. Lookups for keys beyond ~128 always miss. This means the benchmark primarily measures scan efficiency over a small, fully-packed PMA.
+Capacity=16 (128 active cells, ~129 stored). Most inserts silently fail. Lookups for keys >128 all miss.
 
-## Remaining optimization paths (diminishing returns likely):
-- **RCU for index reads**: Replace RwLock with atomic pointer swap. get() loads pointer without lock. Big refactor.
-- **Pack version+marker into AtomicU32**: Fewer struct fields, one less load. ~80 callsite changes.
-- **Reduce move_dest to AtomicI32**: Save 4 bytes per Cell. ~80 callsite changes.
-- **Separate key-only index nodes**: Split Node into key array + block pointer array for better cache density in find().
-- **Early-out for full PMA**: Track element count to bail immediately when PMA is full. Only helps capacity-16 benchmark, not general case.
+## Remaining paths:
+- **Seqlock for insert read path**: Replace insert's read lock with seqlock. ~7ms potential gain but complex retry logic.
+- **Element count early-out**: Track stored count, bail immediately when full. Benchmark-specific but general optimization.
+- **Pack version+marker into AtomicU32**: Single load instead of two in from_raw. ~80 callsite refactor.
 
-## Exhausted paths (no more gains expected):
-- All atomic ordering relaxations have been applied where safe
-- All hot methods have #[inline(always)]
-- All hot paths use raw pointers instead of CellGuard
-- Build flags (codegen-units=1) applied
-- LTO: no improvement beyond codegen-units=1
-- CellGuard struct size optimization: lazy move_dest didn't help
-- Key enum optimizations: no measurable impact for primitive keys
+## Exhausted:
+- All hot methods #[inline(always)]
+- All hot paths use raw pointers (no CellGuard)
+- Atomic orderings fully relaxed where safe
+- Build: codegen-units=1
+- VecDeque→Vec, pre-allocate, ilog2 direct index
+- unreachable_unchecked for dead branches
+- Dead code removed (Block.length, CellData.marker)
+- RwLock eliminated for get() via seqlock
+- Node enum: split find, get_unchecked, #[cold] — no improvement

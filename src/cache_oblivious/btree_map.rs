@@ -118,19 +118,33 @@ where
 
         // Retry loop: if we need to rebalance, do it and restart the insert
         'insert_retry: loop {
-            let index = unsafe { self.index.read().unwrap_unchecked() };
-            let (block, min_key) = match index.get_block_for_insert(&key) {
-                SearchResult::Block(block, min_key) => (block, min_key),
-                _ => panic!("No block found for insert of key {:?}", key),
+            // Use seqlock to read the index without acquiring the RwLock.
+            // We only need block pointer and min_key; both are stable after read.
+            let (block_ptr, min_key_gt_key) = loop {
+                let v1 = self.index_seqlock.load(Ordering::Acquire);
+                if v1 & 1 != 0 {
+                    std::hint::spin_loop();
+                    continue;
+                }
+                let index_ref = unsafe { &*self.index_ptr };
+                let result = index_ref.get_block_for_insert(&key);
+                let (block, min_key) = match result {
+                    SearchResult::Block(block, min_key) => (block, min_key),
+                    _ => panic!("No block found for insert of key {:?}", key),
+                };
+                let block_ptr = block.cell_slice_ptr;
+                let gt = min_key > Key::Value(&key);
+                let v2 = self.index_seqlock.load(Ordering::Acquire);
+                if v1 == v2 {
+                    break (block_ptr, gt);
+                }
             };
 
-
             // Raw-pointer scan: avoid CellGuard overhead for empty/non-matching cells
-            let mut scan_ptr = block.cell_slice_ptr;
+            let mut scan_ptr = block_ptr;
             let scan_end = self.active_range_end;
             let mut predecessor_ptr: Option<*const Cell<K, V>> = None;
             let mut first_empty_ptr: Option<*const Cell<K, V>> = None;
-            let min_key_gt_key = min_key > Key::Value(&key);
 
             loop {
                 if scan_ptr > scan_end {
@@ -196,7 +210,6 @@ where
                         }
 
                         // No empty cell — need to rebalance
-                        drop(index);
                         let result = self.rebalance(scan_ptr, true);
                         if result.has_affected_blocks() {
                             if affected_blocks_len < 8 { affected_blocks_buf[affected_blocks_len].write(result.affected_blocks); affected_blocks_len += 1; }
@@ -228,7 +241,6 @@ where
 
             // No empty cell found — rebalance from predecessor
             if let Some(pred_ptr) = predecessor_ptr {
-                drop(index);
                 let result = self.rebalance(pred_ptr, true);
                 if result.has_affected_blocks() {
                     if affected_blocks_len < 8 { affected_blocks_buf[affected_blocks_len].write(result.affected_blocks); affected_blocks_len += 1; }
@@ -288,7 +300,6 @@ where
                         let mut index = unsafe { self.index.write().unwrap_unchecked() };
                         let new_min_key = index.compute_block_min_key(block_idx);
                         index.update_leaf(block_idx, new_min_key);
-                        drop(index);
                         self.index_seqlock.fetch_add(1, Ordering::Release); // even = done
                     }
                 }
