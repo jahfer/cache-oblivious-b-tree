@@ -528,9 +528,13 @@ impl<'a, K: Clone, V: Clone> CellGuard<'a, K, V> {
         // The actual key/value cloning is deferred to cache() when the data is needed.
         let is_filled = (*cell.key.get()).is_some();
         let marker_state = cell.load_marker_state(AtomicOrdering::Acquire);
-        let move_dest = cell.move_dest.load(AtomicOrdering::Acquire);
+        let move_dest = if marker_state == MarkerState::Move {
+            cell.move_dest.load(AtomicOrdering::Acquire)
+        } else {
+            0
+        };
 
-        let version_reread = cell.version.load(AtomicOrdering::SeqCst);
+        let version_reread = cell.version.load(AtomicOrdering::Acquire);
         if version != version_reread {
             return Err(Box::new(CellError::VersionMismatch));
         }

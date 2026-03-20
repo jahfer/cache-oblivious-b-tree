@@ -51,7 +51,8 @@ across all operations.
 ## Constraints
 - All `cargo test` must pass (130 tests + 1 doc test)
 - No new dependencies
-- Must maintain lock-free concurrent safety guarantees
+- **Must maintain cache-oblivious design** (vEB layout, PMA with density invariants)
+- **Must maintain lock-free / wait-free concurrent safety guarantees**
 - The seqlock protocol and CAS marker protocol must remain correct
 - PMA density invariants must be preserved
 
