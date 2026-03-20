@@ -271,7 +271,40 @@ where
         affected_blocks: &[Range<usize>],
         inserted_cell_ptr: Option<*const Cell<K, V>>,
     ) {
-        // Collect affected block indices into a sorted vector for cache-friendly access
+        // Fast path: no rebalance and no insert
+        if affected_blocks.is_empty() && inserted_cell_ptr.is_none() {
+            return;
+        }
+
+        // For the case where only the inserted cell's block needs updating,
+        // check if the min_key actually changed before acquiring the write lock.
+        if affected_blocks.is_empty() {
+            if let Some(ptr) = inserted_cell_ptr {
+                if let Some(block_idx) = self.cell_ptr_to_block_index(ptr) {
+                    // Read the current min_key and compare with the inserted key
+                    let index = self.index.read().unwrap();
+                    let current_min = index.compute_block_min_key(block_idx);
+                    let pos = match index.index_tree.leaf_index_to_position(block_idx) {
+                        Some(p) => p,
+                        None => return,
+                    };
+                    let needs_update = match &index.index_tree.nodes[pos] {
+                        Node::Leaf(existing_min, _) => *existing_min != current_min,
+                        _ => false,
+                    };
+                    drop(index);
+
+                    if needs_update {
+                        let mut index = self.index.write().unwrap();
+                        let new_min_key = index.compute_block_min_key(block_idx);
+                        index.update_leaf(block_idx, new_min_key);
+                    }
+                }
+            }
+            return;
+        }
+
+        // Full path: rebalance happened, update all affected blocks
         let mut blocks_to_update: Vec<usize> = Vec::new();
 
         for range in affected_blocks {
@@ -280,27 +313,15 @@ where
             }
         }
 
-        // Also update the block where we inserted
         if let Some(ptr) = inserted_cell_ptr {
             if let Some(block_idx) = self.cell_ptr_to_block_index(ptr) {
                 blocks_to_update.push(block_idx);
             }
         }
 
-        // Skip if no blocks to update
-        if blocks_to_update.is_empty() {
-            return;
-        }
-
-        // Sort and deduplicate leaf indices for cache-friendly sequential access.
-        // Note: We're sorting logical leaf indices (0, 1, 2, ...), not moving any cells
-        // or nodes. The leaf_positions array in BlockSearchTree maps these indices to
-        // actual node positions in the vEB layout. Sorting ensures we access the PMA
-        // in sequential order when computing min_keys, maximizing cache locality.
         blocks_to_update.sort_unstable();
         blocks_to_update.dedup();
 
-        // Acquire write lock and update each affected block in sorted order
         let mut index = self.index.write().unwrap();
         for block_idx in blocks_to_update {
             let new_min_key = index.compute_block_min_key(block_idx);
