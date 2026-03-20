@@ -2,10 +2,10 @@
 set -euo pipefail
 
 # Quick syntax check
-cargo check --release 2>&1 | grep -E "^error" && exit 1 || true
+CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 cargo check --release 2>&1 | grep -E "^error" && exit 1 || true
 
-# Build release binary
-cargo build --release --bin manual_benchmark 2>/dev/null
+# Build release binary with single codegen unit for maximum optimization
+CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 cargo build --release --bin manual_benchmark 2>/dev/null
 
 # Run 3 times and take median for stability
 declare -a totals
