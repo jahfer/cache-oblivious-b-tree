@@ -626,6 +626,7 @@ where
         }
     }
 
+    #[inline]
     fn within_density_threshold(&self, num_items: usize, numer: usize, count: usize) -> bool {
         let density = self
             .data
@@ -874,6 +875,7 @@ struct VebNavigator {
 
 impl VebNavigator {
     /// Creates a navigator starting at the root of the tree.
+    #[inline]
     fn at_root(tree_size: usize) -> Self {
         VebNavigator {
             position: 0,
@@ -891,6 +893,7 @@ impl VebNavigator {
     ///
     /// # Returns
     /// A new `VebNavigator` pointing to the left child position.
+    #[inline]
     fn left_child(&self, subtree_sizes: &[SubtreeSizes]) -> VebNavigator {
         self.child(subtree_sizes, false)
     }
@@ -902,13 +905,13 @@ impl VebNavigator {
     ///
     /// # Returns
     /// A new `VebNavigator` pointing to the right child position.
+    #[inline]
     fn right_child(&self, subtree_sizes: &[SubtreeSizes]) -> VebNavigator {
         self.child(subtree_sizes, true)
     }
 
     /// Checks if the current position is valid (within the bounds of its subtree).
-    /// This should be called after navigating to check if the resulting position
-    /// actually exists in the tree.
+    #[inline]
     fn is_valid(&self) -> bool {
         self.local_position < self.current_subtree_size
     }
@@ -926,6 +929,7 @@ impl VebNavigator {
     /// When transitioning from upper to lower subtree:
     /// - We jump past the upper subtree
     /// - Then index into the correct lower subtree based on which leaf we came from
+    #[inline]
     fn child(&self, subtree_sizes: &[SubtreeSizes], is_right: bool) -> VebNavigator {
         if self.veb_depth >= subtree_sizes.len() {
             // At the deepest vEB level, use simple binary tree arithmetic
@@ -1167,29 +1171,31 @@ where
     }
 
     /// Creates a navigator starting at the root of the tree.
+    #[inline]
     fn root_navigator(&self) -> VebNavigator {
         VebNavigator::at_root(self.nodes.len())
     }
 
     /// Gets the node at the given navigator position.
+    #[inline]
     fn node_at(&'a self, nav: &VebNavigator) -> &'a Node<K, V> {
         &self.nodes[nav.position]
     }
 
     /// Computes the left child position using implicit vEB navigation.
+    #[inline]
     fn left_child(&self, nav: &VebNavigator) -> VebNavigator {
         nav.left_child(&self.subtree_sizes)
     }
 
     /// Computes the right child position using implicit vEB navigation.
+    #[inline]
     fn right_child(&self, nav: &VebNavigator) -> VebNavigator {
         nav.right_child(&self.subtree_sizes)
     }
 
     /// Search for a block using implicit vEB navigation.
-    ///
-    /// Returns the block containing the search key along with:
-    /// - min_key: the minimum key in this block
+    #[inline]
     fn find<Q>(&'a self, search_key: &Q, for_insertion: bool) -> SearchResult<'a, K, V>
     where
         K: Borrow<Q>,

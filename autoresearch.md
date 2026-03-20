@@ -70,3 +70,7 @@ across all operations.
 ### Dead Ends
 - VecDeque→Vec in rebalance: no measurable improvement, VecDeque overhead negligible for small batches.
 - Direct ilog2 density lookup: no improvement, density_scale array is small.
+- Stack-allocate blocks_to_update in update_index_for_affected_blocks: no improvement.
+- Relax marker_state stores from Release to Relaxed: no improvement on ARM.
+- Precompute min_key comparison in insert: made seq_insert worse.
+- Simplify CellIterator by removing count field: made things worse.

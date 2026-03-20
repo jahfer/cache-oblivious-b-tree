@@ -315,16 +315,19 @@ pub struct CellGuard<'a, K: 'a + Clone, V: 'a + Clone> {
 
 impl<K: Clone, V: Clone> CellGuard<'_, K, V> {
     /// Returns `true` if this cell contains no key-value data.
+    #[inline]
     pub fn is_empty(&self) -> bool {
         !self.is_filled
     }
 
     /// Returns the cached marker state.
+    #[inline]
     pub fn marker_state(&self) -> MarkerState {
         self.cache_marker_state
     }
 
     /// Returns the cached move destination (only valid if marker_state is Move).
+    #[inline]
     pub fn move_dest(&self) -> isize {
         self.cache_move_dest
     }
