@@ -57,7 +57,7 @@ across all operations.
 - PMA density invariants must be preserved
 
 ## What's Been Tried
-### Wins (total -74% from 438ms → 116ms)
+### Wins (total -78% from 438ms → ~98ms)
 1. **SeqCst→Acquire in from_raw** + **lazy move_dest load** (-1.9%): Reduced atomic ordering cost and skipped unnecessary move_dest load for non-Move cells.
 2. **Remove Box<dyn Error> from from_raw/update_marker_state** (-7.2%): Eliminated heap allocation on error paths. Huge impact on lookups (-19%).
 3. **Remove OnceCell from CellGuard** (-5.8%): cache() returns owned data directly, eliminating double-clone.
@@ -83,8 +83,12 @@ across all operations.
 22. **ilog2 direct index + get_unchecked for density threshold** (-2.3%): Eliminates O(8) linear scan.
 23. **unreachable_unchecked for Infimum branch** (-1.4%): Eliminates dead code path in find() match.
 24. **Remove unused length field from Block** (cleanup): Dead code, saves 8 bytes per node.
+25. **Wait-free seqlock for get()** (-2.1%): Bypass RwLock entirely for reads via raw pointer + version validation.
+26. **Seqlock bypass for insert's index read** (-4.5%): Same seqlock pattern for insert's find() call.
+27. **Seqlock bypass for update_index read** (consistency): All read paths now use seqlock.
+28. **Relaxed ordering for seqlock v2** (-1.2%): v2 re-read is validation-only, no data dependency.
 
-### Dead Ends (session 1-2)
+### Dead Ends
 - VecDeque→Vec in rebalance: no improvement.
 - Direct ilog2 density lookup: no improvement.
 - Stack-allocate blocks_to_update: no improvement.
