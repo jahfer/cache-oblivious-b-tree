@@ -681,13 +681,27 @@ where
         match self.index_tree.find(search_key, false) {
             SearchResult::NotFound => return None,
             SearchResult::Block(block, ..) => {
-                let iter = CellIterator::new(block.cell_slice_ptr, self.map.active_range.end);
+                // Fast path: iterate raw pointers, avoid CellGuard construction overhead.
+                // Only create CellGuard for Move marker handling.
+                let mut ptr = block.cell_slice_ptr;
+                let end = self.map.active_range.end;
 
-                for cell_guard in iter {
-                    if !cell_guard.is_empty() {
-                        // Check for Move marker - if the cell's data was moved during rebalance,
-                        // follow the dest_index to read from the destination cell.
-                        if cell_guard.marker_state() == MarkerState::Move {
+                loop {
+                    if ptr > end {
+                        return None;
+                    }
+
+                    // SAFETY: ptr is within [block.cell_slice_ptr, active_range.end]
+                    let cell = unsafe { &*ptr };
+
+                    // Fast empty check — no atomic loads
+                    let key_ref = unsafe { &*cell.key.get() };
+                    if let Some(k) = key_ref {
+                        // Cell has data. Check marker for Move state.
+                        let marker = cell.load_marker_state(Ordering::Acquire);
+                        if marker == MarkerState::Move {
+                            // Slow path: handle Move via CellGuard
+                            let cell_guard = unsafe { CellGuard::from_raw(ptr) };
                             let dest_index = cell_guard.move_dest();
                             let dest_ptr =
                                 unsafe { self.map.active_range.start.offset(dest_index) };
@@ -700,32 +714,43 @@ where
                                                 return Some(val);
                                             }
                                         }
-                                        std::cmp::Ordering::Greater => continue,
-                                        std::cmp::Ordering::Less => {}
+                                        _ => {}
                                     }
                                 }
                             }
+                            // Move handled, advance to next cell
+                            ptr = unsafe { ptr.add(1) };
                             continue;
                         }
 
-                        // Compare key by reference (no clone) — only clone value on match
-                        match cell_guard.compare_key(search_key) {
-                            Ok(std::cmp::Ordering::Equal) => {
-                                if let Ok(val) = cell_guard.clone_value() {
+                        // Normal cell: compare key by reference (no atomic, no clone)
+                        let cmp = k.borrow().cmp(search_key);
+                        match cmp {
+                            std::cmp::Ordering::Equal => {
+                                // Key match! Now validate version and clone value.
+                                let version = cell.version.load(Ordering::Acquire);
+                                let val_ref = unsafe { &*cell.value.get() };
+                                if let Some(v) = val_ref {
+                                    // Re-read version to validate consistency
+                                    let version2 = cell.version.load(Ordering::Acquire);
+                                    if version == version2 {
+                                        return Some(v.clone());
+                                    }
+                                }
+                                // Version mismatch — fall back to CellGuard
+                                let guard = unsafe { CellGuard::from_raw(ptr) };
+                                if let Ok(val) = guard.clone_value() {
                                     return Some(val);
                                 }
-                                // Version mismatch on value read — shouldn't happen in single-thread
-                                // but continue iterating for safety
-                                continue;
+                                // Still failed, continue
                             }
-                            Ok(std::cmp::Ordering::Greater) => return None,
-                            Ok(std::cmp::Ordering::Less) => continue,
-                            Err(_) => continue, // Version mismatch, skip
+                            std::cmp::Ordering::Greater => return None,
+                            std::cmp::Ordering::Less => {}
                         }
                     }
-                }
 
-                None
+                    ptr = unsafe { ptr.add(1) };
+                }
             }
         }
     }
