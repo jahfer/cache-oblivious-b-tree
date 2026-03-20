@@ -3636,6 +3636,12 @@ mod tests {
 
         let cell: Cell<u32, String> = Cell::default();
 
+        // Pre-fill cell so from_raw loads version
+        unsafe {
+            cell.key.get().write(Some(1));
+            cell.value.get().write(Some(String::from("initial")));
+        }
+
         // Create a guard while version is 1
         let guard = unsafe { CellGuard::from_raw(&cell as *const Cell<u32, String>) };
         assert_eq!(guard.cache_version, 1);
