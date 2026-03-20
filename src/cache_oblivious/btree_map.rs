@@ -74,7 +74,10 @@ where
         K: Debug,
     {
         // Collect affected blocks from rebalance operations
-        let mut affected_blocks: Vec<Range<usize>> = Vec::new();
+        // Use a fixed-size array to avoid heap allocation — most inserts do 0-2 rebalances
+        let mut affected_blocks_buf: [std::mem::MaybeUninit<Range<usize>>; 8] =
+            unsafe { std::mem::MaybeUninit::uninit().assume_init() };
+        let mut affected_blocks_len: usize = 0;
         let mut inserted_cell_ptr: Option<*const Cell<K, V>> = None;
 
         // Retry loop: if we need to rebalance, do it and restart the insert
@@ -188,7 +191,7 @@ where
                         drop(index); // Release read lock before rebalance
                         let result = self.rebalance(cell_guard.inner, true);
                         if result.has_affected_blocks() {
-                            affected_blocks.push(result.affected_blocks);
+                            if affected_blocks_len < 8 { affected_blocks_buf[affected_blocks_len].write(result.affected_blocks); affected_blocks_len += 1; }
                         }
 
                         // Restart insert from the top - the gap is now created
@@ -239,7 +242,7 @@ where
                 drop(index);
                 let result = self.rebalance(pred.inner, true);
                 if result.has_affected_blocks() {
-                    affected_blocks.push(result.affected_blocks);
+                    if affected_blocks_len < 8 { affected_blocks_buf[affected_blocks_len].write(result.affected_blocks); affected_blocks_len += 1; }
                 }
                 continue 'insert_retry;
             }
@@ -249,7 +252,14 @@ where
         }
 
         // Update the index for affected blocks
-        self.update_index_for_affected_blocks(&affected_blocks, inserted_cell_ptr);
+        // SAFETY: affected_blocks_buf[0..affected_blocks_len] are all initialized via .write()
+        let affected_blocks: &[Range<usize>] = unsafe {
+            std::slice::from_raw_parts(
+                affected_blocks_buf.as_ptr() as *const Range<usize>,
+                affected_blocks_len,
+            )
+        };
+        self.update_index_for_affected_blocks(affected_blocks, inserted_cell_ptr);
     }
 
     /// Updates the index for blocks affected by rebalance operations and the insertion.
