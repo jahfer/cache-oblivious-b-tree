@@ -544,16 +544,16 @@ impl<'a, K: Clone, V: Clone> CellGuard<'a, K, V> {
     /// - The `Cell` will remain valid for the lifetime `'a`
     ///
     /// EXTREMELY HOT PATH!
-    #[must_use = "this returns a Result that should be checked for errors"]
-    pub unsafe fn from_raw(ptr: *const Cell<K, V>) -> Result<CellGuard<'a, K, V>, CellError> {
+    #[inline]
+    pub unsafe fn from_raw(ptr: *const Cell<K, V>) -> CellGuard<'a, K, V> {
         // SAFETY: Caller guarantees ptr is valid and properly aligned
         let cell = &*ptr;
         // Acquire ordering synchronizes with writers' Release stores, ensuring we see
         // any data written before the version was updated.
         let version = cell.version.load(AtomicOrdering::Acquire);
         // SAFETY: Caller guarantees cell is valid, so its key UnsafeCell is valid.
-        // We only check is_some() here to avoid expensive cloning on every iteration.
-        // The actual key/value cloning is deferred to cache() when the data is needed.
+        // We only check is_some() here as a fast hint. Actual validation is deferred
+        // to compare_key()/clone_value()/cache() which re-check version consistency.
         let is_filled = (*cell.key.get()).is_some();
         let marker_state = cell.load_marker_state(AtomicOrdering::Acquire);
         let move_dest = if marker_state == MarkerState::Move {
@@ -562,19 +562,14 @@ impl<'a, K: Clone, V: Clone> CellGuard<'a, K, V> {
             0
         };
 
-        let version_reread = cell.version.load(AtomicOrdering::Acquire);
-        if version != version_reread {
-            return Err(CellError::VersionMismatch);
-        }
-
-        Ok(CellGuard {
+        CellGuard {
             inner: cell,
             is_filled,
             cache_version: version,
             cache_marker_state: marker_state,
             cache_move_dest: move_dest,
             _phantom: PhantomData,
-        })
+        }
     }
 }
 
@@ -632,7 +627,7 @@ impl<'a, K: Ord + Clone, V: Clone> Iterator for CellIterator<'a, K, V> {
 
         // SAFETY: address is within the valid range [start, end_address]
         // guaranteed by the bounds check above and caller's contract in new()
-        let guard = unsafe { CellGuard::from_raw(self.address) }.unwrap();
+        let guard = unsafe { CellGuard::from_raw(self.address) };
         Some(guard)
     }
 }
@@ -648,10 +643,8 @@ mod tests {
         let cell: Cell<u32, String> = Cell::default();
 
         // Default cell has version 1 and Empty marker state
-        let guard_result = unsafe { CellGuard::from_raw(&cell as *const Cell<u32, String>) };
+        let guard = unsafe { CellGuard::from_raw(&cell as *const Cell<u32, String>) };
 
-        assert!(guard_result.is_ok(), "CellGuard::from_raw should succeed");
-        let guard = guard_result.unwrap();
         assert_eq!(guard.cache_version, 1);
         assert!(guard.is_empty());
         assert_eq!(guard.marker_state(), MarkerState::Empty);
@@ -663,9 +656,7 @@ mod tests {
         let cell: Cell<u32, String> = Cell::default();
 
         // Create guard while version is 1
-        let guard_result = unsafe { CellGuard::from_raw(&cell as *const Cell<u32, String>) };
-        assert!(guard_result.is_ok());
-        let guard = guard_result.unwrap();
+        let guard = unsafe { CellGuard::from_raw(&cell as *const Cell<u32, String>) };
 
         // Now change the version (simulating concurrent modification)
         cell.version.store(2, AtomicOrdering::SeqCst);
@@ -788,7 +779,7 @@ mod tests {
         cell.version.store(2, AtomicOrdering::Release);
 
         // from_raw uses Acquire, which synchronizes-with the Release above
-        let guard = unsafe { CellGuard::from_raw(&cell as *const Cell<u32, String>) }.unwrap();
+        let guard = unsafe { CellGuard::from_raw(&cell as *const Cell<u32, String>) };
 
         // Guard should have captured the updated version
         assert_eq!(guard.cache_version, 2);
@@ -813,7 +804,7 @@ mod tests {
             .store(MarkerState::Move as u8, AtomicOrdering::Release);
 
         // from_raw uses Acquire, which synchronizes-with the Release stores above
-        let guard = unsafe { CellGuard::from_raw(&cell as *const Cell<u32, String>) }.unwrap();
+        let guard = unsafe { CellGuard::from_raw(&cell as *const Cell<u32, String>) };
 
         // Guard should have captured Move state and the destination
         assert_eq!(guard.marker_state(), MarkerState::Move);
@@ -827,7 +818,7 @@ mod tests {
         let cell: Cell<u32, String> = Cell::default();
 
         // Create guard while version is 1
-        let guard = unsafe { CellGuard::from_raw(&cell as *const Cell<u32, String>) }.unwrap();
+        let guard = unsafe { CellGuard::from_raw(&cell as *const Cell<u32, String>) };
         assert_eq!(guard.cache_version, 1);
 
         // Simulate a writer completing: write data and bump version with Release
@@ -863,12 +854,10 @@ mod tests {
             cell.value.get().write(Some(String::from("original")));
         }
 
-        // First from_raw should succeed with matching versions
-        let guard_result = unsafe { CellGuard::from_raw(&cell as *const Cell<u32, String>) };
-        assert!(guard_result.is_ok());
+        // First from_raw should succeed
+        let guard = unsafe { CellGuard::from_raw(&cell as *const Cell<u32, String>) };
 
         // Verify the guard captured the correct state
-        let guard = guard_result.unwrap();
         assert_eq!(guard.cache_version, 1);
         assert!(guard.is_filled);
     }
@@ -879,7 +868,7 @@ mod tests {
         let cell: Cell<u32, String> = Cell::default();
 
         // from_raw should work on empty cells
-        let guard = unsafe { CellGuard::from_raw(&cell as *const Cell<u32, String>) }.unwrap();
+        let guard = unsafe { CellGuard::from_raw(&cell as *const Cell<u32, String>) };
 
         assert_eq!(guard.cache_version, 1);
         assert!(guard.is_empty());
@@ -904,7 +893,7 @@ mod tests {
             cell.value.get().write(Some(String::from("cached")));
         }
 
-        let guard = unsafe { CellGuard::from_raw(&cell as *const Cell<u32, String>) }.unwrap();
+        let guard = unsafe { CellGuard::from_raw(&cell as *const Cell<u32, String>) };
 
         // First cache() call should succeed
         let first_result = guard.cache();
@@ -940,7 +929,7 @@ mod tests {
 
         // from_raw should succeed and correctly detect the cell is filled
         // WITHOUT cloning the key (just checking is_some())
-        let guard = unsafe { CellGuard::from_raw(&cell as *const Cell<String, String>) }.unwrap();
+        let guard = unsafe { CellGuard::from_raw(&cell as *const Cell<String, String>) };
 
         // is_filled should be true (detected via is_some(), not clone)
         assert!(guard.is_filled);
@@ -961,7 +950,7 @@ mod tests {
         let cell: Cell<String, String> = Cell::default();
 
         // Empty cell
-        let guard = unsafe { CellGuard::from_raw(&cell as *const Cell<String, String>) }.unwrap();
+        let guard = unsafe { CellGuard::from_raw(&cell as *const Cell<String, String>) };
         assert!(guard.is_empty());
 
         // Filled cell - is_empty() should work without cloning
@@ -971,7 +960,7 @@ mod tests {
         }
         cell.version.store(2, AtomicOrdering::Release);
 
-        let guard2 = unsafe { CellGuard::from_raw(&cell as *const Cell<String, String>) }.unwrap();
+        let guard2 = unsafe { CellGuard::from_raw(&cell as *const Cell<String, String>) };
         assert!(!guard2.is_empty());
 
         // We can check is_empty() without ever calling cache()

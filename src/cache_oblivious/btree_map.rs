@@ -691,18 +691,17 @@ where
                             let dest_index = cell_guard.move_dest();
                             let dest_ptr =
                                 unsafe { self.map.active_range.start.offset(dest_index) };
-                            if let Ok(dest_guard) = unsafe { CellGuard::from_raw(dest_ptr) } {
-                                if !dest_guard.is_empty() {
-                                    if let Ok(ordering) = dest_guard.compare_key(search_key) {
-                                        match ordering {
-                                            std::cmp::Ordering::Equal => {
-                                                if let Ok(val) = dest_guard.clone_value() {
-                                                    return Some(val);
-                                                }
+                            let dest_guard = unsafe { CellGuard::from_raw(dest_ptr) };
+                            if !dest_guard.is_empty() {
+                                if let Ok(ordering) = dest_guard.compare_key(search_key) {
+                                    match ordering {
+                                        std::cmp::Ordering::Equal => {
+                                            if let Ok(val) = dest_guard.clone_value() {
+                                                return Some(val);
                                             }
-                                            std::cmp::Ordering::Greater => continue,
-                                            std::cmp::Ordering::Less => {}
                                         }
+                                        std::cmp::Ordering::Greater => continue,
+                                        std::cmp::Ordering::Less => {}
                                     }
                                 }
                             }
@@ -3557,7 +3556,7 @@ mod tests {
             .store(MarkerState::Empty as u8, Ordering::Release);
 
         // Now simulate reader using Acquire semantics (via CellGuard::from_raw)
-        let guard = unsafe { CellGuard::from_raw(&cell as *const Cell<u32, String>) }.unwrap();
+        let guard = unsafe { CellGuard::from_raw(&cell as *const Cell<u32, String>) };
 
         // Acquire load synchronizes-with Release stores above
         assert_eq!(guard.cache_version, 2);
@@ -3638,7 +3637,7 @@ mod tests {
         let cell: Cell<u32, String> = Cell::default();
 
         // Create a guard while version is 1
-        let guard = unsafe { CellGuard::from_raw(&cell as *const Cell<u32, String>) }.unwrap();
+        let guard = unsafe { CellGuard::from_raw(&cell as *const Cell<u32, String>) };
         assert_eq!(guard.cache_version, 1);
 
         // Simulate a writer completing: write data and bump version with Release
@@ -3685,7 +3684,7 @@ mod tests {
             .store(MarkerState::Empty as u8, Ordering::Release);
 
         // Reader with Acquire load should see the data
-        let guard = unsafe { CellGuard::from_raw(&cell as *const Cell<u32, String>) }.unwrap();
+        let guard = unsafe { CellGuard::from_raw(&cell as *const Cell<u32, String>) };
         assert_eq!(guard.cache_version, 5);
 
         let cache_result = guard.cache();
@@ -3723,7 +3722,7 @@ mod tests {
             .store(MarkerState::Empty as u8, Ordering::Release);
 
         // Create a guard to perform CAS (simulating the update_marker_state path)
-        let mut guard = unsafe { CellGuard::from_raw(&cell as *const Cell<u32, String>) }.unwrap();
+        let mut guard = unsafe { CellGuard::from_raw(&cell as *const Cell<u32, String>) };
 
         // The guard should have captured the state via Acquire
         assert_eq!(guard.cache_version, 2);
@@ -3758,7 +3757,7 @@ mod tests {
         let cell: Cell<u32, String> = Cell::default();
 
         // Create guard expecting Empty marker
-        let mut guard = unsafe { CellGuard::from_raw(&cell as *const Cell<u32, String>) }.unwrap();
+        let mut guard = unsafe { CellGuard::from_raw(&cell as *const Cell<u32, String>) };
         assert_eq!(guard.marker_state(), MarkerState::Empty);
 
         // Another "thread" changes the marker to Inserting before our CAS
@@ -4058,7 +4057,7 @@ mod tests {
         // Get a mutable guard
         // SAFETY: cell is valid and lives for the scope of this function
         let mut guard = unsafe {
-            CellGuard::from_raw(&cell as *const Cell<i32, i32>).expect("Should get guard")
+            CellGuard::from_raw(&cell as *const Cell<i32, i32>)
         };
 
         // Use update_marker_state to set Move marker with destination
@@ -4157,7 +4156,7 @@ mod tests {
             .store(MarkerState::Empty as u8, Ordering::Release);
 
         // Reader with Acquire load should see the moved data
-        let guard = unsafe { CellGuard::from_raw(&dest_cell as *const Cell<u32, String>) }.unwrap();
+        let guard = unsafe { CellGuard::from_raw(&dest_cell as *const Cell<u32, String>) };
         assert_eq!(
             guard.cache_version, source_version,
             "Reader should observe the version stored with Release"
@@ -4208,7 +4207,7 @@ mod tests {
         assert_eq!(marker, MarkerState::Empty);
 
         // After seeing Empty marker via Acquire, all prior writes must be visible
-        let guard = unsafe { CellGuard::from_raw(&dest_cell as *const Cell<u32, String>) }.unwrap();
+        let guard = unsafe { CellGuard::from_raw(&dest_cell as *const Cell<u32, String>) };
         let cache_result = guard.cache();
         assert!(cache_result.is_ok());
         let data = cache_result.unwrap().unwrap();
@@ -4239,7 +4238,7 @@ mod tests {
 
         // Each reader should see consistent data for its cell
         for (i, cell) in dest_cells.iter().enumerate() {
-            let guard = unsafe { CellGuard::from_raw(cell as *const Cell<u32, String>) }.unwrap();
+            let guard = unsafe { CellGuard::from_raw(cell as *const Cell<u32, String>) };
             let cache_result = guard.cache();
             assert!(cache_result.is_ok(), "Cell {} cache should succeed", i);
             let data = cache_result.unwrap().unwrap();
@@ -4289,8 +4288,7 @@ mod tests {
 
                 // Then reads data via CellGuard
                 let guard =
-                    unsafe { CellGuard::from_raw(&*cell_clone as *const Cell<u64, String>) }
-                        .unwrap();
+                    unsafe { CellGuard::from_raw(&*cell_clone as *const Cell<u64, String>) };
                 let cache_result = guard.cache();
                 assert!(cache_result.is_ok(), "cache() should succeed");
                 let data = cache_result.unwrap().unwrap();
@@ -4347,7 +4345,7 @@ mod tests {
             .store(MarkerState::Empty as u8, Ordering::Release);
 
         // Reader of destination should see the moved data
-        let guard = unsafe { CellGuard::from_raw(&dest_cell as *const Cell<u32, String>) }.unwrap();
+        let guard = unsafe { CellGuard::from_raw(&dest_cell as *const Cell<u32, String>) };
         let cache_result = guard.cache();
         assert!(cache_result.is_ok());
         let data = cache_result.unwrap().unwrap();
