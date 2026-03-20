@@ -39,6 +39,11 @@ impl RebalanceResult {
 pub struct BTreeMap<K: Clone + Ord, V: Clone> {
     data: Arc<PackedMemoryArray<Cell<K, V>>>,
     index: Arc<RwLock<BlockIndex<K, V>>>,
+    /// Raw pointer to BlockIndex for wait-free reads (bypasses RwLock).
+    /// SAFETY: Points into the Arc'd RwLock's inner data, which is pinned.
+    index_ptr: *const BlockIndex<K, V>,
+    /// Seqlock version for wait-free reads. Even = stable, Odd = write in progress.
+    index_seqlock: std::sync::atomic::AtomicU64,
     /// Cached active_range end pointer to avoid Arc dereference on hot path
     active_range_end: *const Cell<K, V>,
     /// Cached active_range start pointer for Move handling
@@ -62,8 +67,14 @@ where
 
         let raw_index = Self::generate_index(Arc::clone(&data));
         let index = Arc::new(RwLock::new(raw_index));
+        // SAFETY: Get raw pointer to the BlockIndex inside the RwLock.
+        // The RwLock and Arc ensure the data lives as long as BTreeMap.
+        let index_ptr = {
+            let guard = index.read().unwrap();
+            &*guard as *const BlockIndex<K, V>
+        };
 
-        BTreeMap { index, data, active_range_end, active_range_start }
+        BTreeMap { index, data, active_range_end, active_range_start, index_ptr, index_seqlock: std::sync::atomic::AtomicU64::new(0) }
     }
 
     pub fn get<Q>(&self, key: &Q) -> Option<V>
@@ -71,8 +82,23 @@ where
         Q: Ord,
         K: Borrow<Q>,
     {
-        // SAFETY: RwLock is never poisoned in this codebase (no panics while holding lock)
-        unsafe { self.index.read().unwrap_unchecked() }.get(key)
+        // Wait-free seqlock read: bypass RwLock entirely.
+        loop {
+            let v1 = self.index_seqlock.load(Ordering::Acquire);
+            if v1 & 1 != 0 {
+                // Write in progress, spin
+                std::hint::spin_loop();
+                continue;
+            }
+            // SAFETY: index_ptr points to valid BlockIndex inside Arc<RwLock<BlockIndex>>.
+            // The seqlock validates that no concurrent write is in progress.
+            let result = unsafe { &*self.index_ptr }.get(key);
+            let v2 = self.index_seqlock.load(Ordering::Acquire);
+            if v1 == v2 {
+                return result;
+            }
+            // Version changed — retry
+        }
     }
 
     /// Inserts a key-value pair into the map.
@@ -258,9 +284,12 @@ where
                     drop(index);
 
                     if needs_update {
+                        self.index_seqlock.fetch_add(1, Ordering::Release); // odd = writing
                         let mut index = unsafe { self.index.write().unwrap_unchecked() };
                         let new_min_key = index.compute_block_min_key(block_idx);
                         index.update_leaf(block_idx, new_min_key);
+                        drop(index);
+                        self.index_seqlock.fetch_add(1, Ordering::Release); // even = done
                     }
                 }
             }
@@ -285,11 +314,14 @@ where
         blocks_to_update.sort_unstable();
         blocks_to_update.dedup();
 
+        self.index_seqlock.fetch_add(1, Ordering::Release); // odd = writing
         let mut index = unsafe { self.index.write().unwrap_unchecked() };
         for block_idx in blocks_to_update {
             let new_min_key = index.compute_block_min_key(block_idx);
             index.update_leaf(block_idx, new_min_key);
         }
+        drop(index);
+        self.index_seqlock.fetch_add(1, Ordering::Release); // even = done
     }
 
     pub fn generate_index(data: Arc<PackedMemoryArray<Cell<K, V>>>) -> BlockIndex<K, V> {

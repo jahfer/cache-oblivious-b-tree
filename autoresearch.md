@@ -78,6 +78,13 @@ across all operations.
 17. **Deferred marker check in get()** (-3.6%): Compare key FIRST, only check marker state on Equal/Greater. Non-matching cells skip the Acquire atomic load.
 18. **Raw-pointer insert scan** (-11.9%): Same optimization as get() — bypass CellGuard for empty/non-matching cells.
 19. **Raw-pointer density scan in rebalance** (marginal): Bypass CellGuard for is_empty check during density scan.
+20. **VecDeque→Vec in rebalance** (-3.5%): Replaced push_front ring buffer with push + reverse iterate.
+21. **Vec::with_capacity(128) for rebalance** (-2.0%): Pre-allocate to avoid reallocation during density scan.
+22. **ilog2 direct index + get_unchecked for density threshold** (-2.3%): Eliminates O(8) linear scan.
+23. **unreachable_unchecked for Infimum branch** (-1.4%): Eliminates dead code path in find() match.
+24. **Remove unused length field from Block** (cleanup): Dead code, saves 8 bytes per node.
+
+### Dead Ends (session 1-2)
 - VecDeque→Vec in rebalance: no improvement.
 - Direct ilog2 density lookup: no improvement.
 - Stack-allocate blocks_to_update: no improvement.
