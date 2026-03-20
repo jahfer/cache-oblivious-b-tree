@@ -680,42 +680,43 @@ where
 
                 for cell_guard in iter {
                     if !cell_guard.is_empty() {
-                        let cache = cell_guard.cache().unwrap().unwrap();
-
                         // Check for Move marker - if the cell's data was moved during rebalance,
                         // follow the dest_index to read from the destination cell.
                         if cell_guard.marker_state() == MarkerState::Move {
                             let dest_index = cell_guard.move_dest();
-                            // The dest_index is an offset from active_range.start
-                            // SAFETY: dest_index was computed during rebalance via
-                            // offset_from(active_range.start), so adding it back
-                            // produces a valid pointer within the PMA
                             let dest_ptr =
                                 unsafe { self.map.active_range.start.offset(dest_index) };
-                            // Read the destination cell
-                            // SAFETY: dest_ptr is within active_range as computed above
                             if let Ok(dest_guard) = unsafe { CellGuard::from_raw(dest_ptr) } {
                                 if !dest_guard.is_empty() {
-                                    if let Ok(Some(dest_cache)) = dest_guard.cache() {
-                                        let dest_key = dest_cache.key.borrow();
-                                        if dest_key == search_key {
-                                            return Some(dest_cache.value.clone());
-                                        } else if dest_key > search_key {
-                                            // Continue iterating - the data we want might be elsewhere
-                                            continue;
+                                    if let Ok(ordering) = dest_guard.compare_key(search_key) {
+                                        match ordering {
+                                            std::cmp::Ordering::Equal => {
+                                                if let Ok(val) = dest_guard.clone_value() {
+                                                    return Some(val);
+                                                }
+                                            }
+                                            std::cmp::Ordering::Greater => continue,
+                                            std::cmp::Ordering::Less => {}
                                         }
                                     }
                                 }
                             }
-                            // If dest read failed or didn't match, continue iterating
                             continue;
                         }
 
-                        let cache_key = cache.key.borrow();
-                        if cache_key == search_key {
-                            return Some(cache.value);
-                        } else if cache_key > search_key {
-                            return None;
+                        // Compare key by reference (no clone) — only clone value on match
+                        match cell_guard.compare_key(search_key) {
+                            Ok(std::cmp::Ordering::Equal) => {
+                                if let Ok(val) = cell_guard.clone_value() {
+                                    return Some(val);
+                                }
+                                // Version mismatch on value read — shouldn't happen in single-thread
+                                // but continue iterating for safety
+                                continue;
+                            }
+                            Ok(std::cmp::Ordering::Greater) => return None,
+                            Ok(std::cmp::Ordering::Less) => continue,
+                            Err(_) => continue, // Version mismatch, skip
                         }
                     }
                 }

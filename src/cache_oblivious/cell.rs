@@ -1,4 +1,5 @@
 use std::cell::UnsafeCell;
+use std::borrow::Borrow;
 use std::cmp::{Ord, Ordering};
 use std::error::Error;
 use std::fmt::{self, Debug, Display};
@@ -373,6 +374,52 @@ impl<K: Clone, V: Clone> CellGuard<'_, K, V> {
         };
 
         Ok(result)
+    }
+
+    /// Compares the cell's key against a search key by reference, without cloning.
+    ///
+    /// Returns:
+    /// - `Ok(Ordering)` — the ordering of cell_key vs search_key
+    /// - `Err(CellReadError)` — version mismatch (concurrent modification)
+    ///
+    /// This is much cheaper than `cache()` for the common case in `get()` where
+    /// the key doesn't match and we skip to the next cell.
+    ///
+    /// # Safety
+    /// Uses the same version-validation protocol as `cache()`.
+    #[inline]
+    pub fn compare_key<Q>(&self, search_key: &Q) -> Result<std::cmp::Ordering, CellReadError>
+    where
+        K: Borrow<Q>,
+        Q: Ord,
+    {
+        let version = self.inner.version.load(AtomicOrdering::Acquire);
+        if version != self.cache_version {
+            return Err(CellReadError {});
+        }
+        // SAFETY: Version validated — no concurrent write in progress.
+        let key_ref = unsafe { &*self.inner.key.get() };
+        match key_ref {
+            Some(k) => Ok(k.borrow().cmp(search_key)),
+            None => Err(CellReadError {}), // Cell was emptied
+        }
+    }
+
+    /// Clones just the value from the cell, with version validation.
+    ///
+    /// Use after `compare_key()` confirms a match to avoid cloning the key.
+    #[inline]
+    pub fn clone_value(&self) -> Result<V, CellReadError> {
+        let version = self.inner.version.load(AtomicOrdering::Acquire);
+        if version != self.cache_version {
+            return Err(CellReadError {});
+        }
+        // SAFETY: Version validated — no concurrent write in progress.
+        let val_ref = unsafe { &*self.inner.value.get() };
+        match val_ref {
+            Some(v) => Ok(v.clone()),
+            None => Err(CellReadError {}),
+        }
     }
 
     /// Atomically updates the cell's marker state using compare-and-swap.
