@@ -1,0 +1,59 @@
+# Autoresearch: Cache-Oblivious B-Tree Performance Optimization
+
+## Objective
+Optimize the cache-oblivious B-tree implementation for maximum throughput on core operations:
+sequential insert, random insert, sequential lookup, random lookup, and mixed workloads.
+The workload uses 1M elements (u64 keys and usize values) and measures total wall-clock time
+across all operations.
+
+### Architecture Overview
+- **BTreeMap**: Main map interface with `get()` and `insert()` operations.
+- **PackedMemoryArray (PMA)**: Underlying gapped array storage with density-based rebalancing.
+  - 4x allocated capacity (double-exponential sizing), 1/4 buffer on each side, 1/2 active.
+  - Density thresholds at each tree level trigger rebalancing.
+- **BlockSearchTree**: van Emde Boas (vEB) layout implicit binary search tree for O(log N) block lookup.
+  - Precomputed subtree sizes for O(log log N) child navigation.
+  - Leaf nodes map to PMA blocks (slot_size = log2(requested_capacity)).
+- **Cell**: Lock-free cell with version-based seqlock and CAS markers (Empty/Move/Inserting/Deleting).
+- **CellIterator**: Raw pointer-based iteration over PMA cells.
+
+### Key Hot Paths
+1. **`get()`**: BlockSearchTree::find → CellIterator scan within block → version-validated read
+2. **`insert()`**: BlockSearchTree::find → CellIterator scan → CAS marker → write → version bump
+   - May trigger `rebalance()` if no empty cell found → even-spread redistribution
+3. **`rebalance()`**: Density scan → collect cells → even-spread → CAS Move markers → copy data
+
+## Metrics
+- **Primary**: `total_ms` (ms, lower is better) — sum of all benchmark operation times
+- **Secondary**:
+  - `seq_insert_ms` — sequential insert time (1M elements)
+  - `rand_insert_ms` — random insert time (1M elements)
+  - `seq_lookup_ms` — sequential lookup time (1M elements)
+  - `rand_lookup_ms` — random lookup time (1M elements)
+  - `mixed_ops_ms` — mixed insert/lookup time (1M operations)
+
+## How to Run
+`./autoresearch.sh` — builds release, runs benchmark, outputs `METRIC name=value` lines.
+
+## Files in Scope
+- `src/cache_oblivious/btree_map.rs` — Main BTreeMap, BlockIndex, BlockSearchTree, insert/get/rebalance logic (~1400 lines)
+- `src/cache_oblivious/cell.rs` — Cell, CellGuard, CellIterator, lock-free protocol (~500 lines)
+- `src/cache_oblivious/packed_memory_array.rs` — PMA allocation, density config, active range (~200 lines)
+- `src/cache_oblivious/mod.rs` — module re-exports
+- `src/lib.rs` — crate root, jemalloc global allocator, integration tests
+- `src/manual_benchmark.rs` — manual benchmark binary (basis for autoresearch.sh)
+
+## Off Limits
+- `Cargo.toml` — do not add/remove dependencies
+- `benches/` — criterion benchmarks, not used for autoresearch
+- `.github/`, `.vscode/`, `plans/` — project metadata
+
+## Constraints
+- All `cargo test` must pass (130 tests + 1 doc test)
+- No new dependencies
+- Must maintain lock-free concurrent safety guarantees
+- The seqlock protocol and CAS marker protocol must remain correct
+- PMA density invariants must be preserved
+
+## What's Been Tried
+(Empty — baseline established)

@@ -68,7 +68,11 @@ where
         self.index.read().unwrap().get(key)
     }
 
-    pub fn insert<'a>(&'a mut self, key: K, value: V)
+    /// Inserts a key-value pair into the map.
+    ///
+    /// This method is thread-safe and wait-free for readers. Writers use CAS operations
+    /// on cell markers to coordinate, with the index protected by an RwLock.
+    pub fn insert(&self, key: K, value: V)
     where
         K: Debug,
     {
@@ -253,7 +257,7 @@ where
     /// For cache-oblivious efficiency, blocks are updated in sorted order (by leaf index)
     /// to maximize memory locality when accessing the vEB-layout tree.
     fn update_index_for_affected_blocks(
-        &mut self,
+        &self,
         affected_blocks: &[Range<usize>],
         inserted_cell_ptr: Option<*const Cell<K, V>>,
     ) {
@@ -2323,7 +2327,7 @@ mod tests {
     #[test]
     fn test_update_index_for_affected_blocks_empty() {
         // When there are no affected blocks, update should be a no-op
-        let mut btree: BTreeMap<u32, u32> = BTreeMap::new(16);
+        let btree: BTreeMap<u32, u32> = BTreeMap::new(16);
 
         // Call with empty vectors - should not panic
         btree.update_index_for_affected_blocks(&[], None);
@@ -2332,7 +2336,7 @@ mod tests {
     #[test]
     fn test_insert_updates_index_synchronously() {
         // Test that insert immediately updates the index (no 50ms delay)
-        let mut btree: BTreeMap<u32, u32> = BTreeMap::new(16);
+        let btree: BTreeMap<u32, u32> = BTreeMap::new(16);
 
         // Insert a value
         btree.insert(10, 100);
@@ -2351,7 +2355,7 @@ mod tests {
     fn test_insert_multiple_values_index_stays_consistent() {
         // Test that multiple inserts maintain a consistent index
         // Use a small capacity similar to the working integration tests
-        let mut btree: BTreeMap<u8, u8> = BTreeMap::new(16);
+        let btree: BTreeMap<u8, u8> = BTreeMap::new(16);
 
         // Insert several values (ascending order first to match add_ordered_values pattern)
         btree.insert(3, 30);
@@ -2373,7 +2377,7 @@ mod tests {
         use std::time::Instant;
 
         let start = Instant::now();
-        let mut btree: BTreeMap<u32, u32> = BTreeMap::new(16);
+        let btree: BTreeMap<u32, u32> = BTreeMap::new(16);
 
         // Insert a few values
         for i in 0..5 {
@@ -2400,7 +2404,7 @@ mod tests {
     fn test_insert_uses_direct_pointer_iteration() {
         // Test that insert works correctly with direct pointer iteration
         // by inserting values that would span multiple blocks
-        let mut btree: BTreeMap<u32, u32> = BTreeMap::new(32);
+        let btree: BTreeMap<u32, u32> = BTreeMap::new(32);
 
         // Insert values in reverse order to exercise the rebalancing logic
         for i in (0..20).rev() {
@@ -2417,7 +2421,7 @@ mod tests {
     fn test_insert_middle_of_block_with_direct_iteration() {
         // Test inserting values in the middle of existing data
         // Use same pattern as add_unordered_values which is known to work
-        let mut btree: BTreeMap<u8, u8> = BTreeMap::new(16);
+        let btree: BTreeMap<u8, u8> = BTreeMap::new(16);
 
         // Insert a few values in non-sequential order (same as add_unordered_values)
         btree.insert(5, 50);
@@ -2457,7 +2461,7 @@ mod tests {
     fn test_rebalance_with_direct_iteration() {
         // Test that rebalance works correctly with direct pointer iteration
         // by forcing multiple rebalances through sequential inserts
-        let mut btree: BTreeMap<u32, u32> = BTreeMap::new(16);
+        let btree: BTreeMap<u32, u32> = BTreeMap::new(16);
 
         // Insert enough values to trigger rebalancing
         for i in 0..15 {
@@ -2494,7 +2498,7 @@ mod tests {
         let num_inserts = 50; // More inserts for more stable timing
 
         // Measure insert time for small tree
-        let mut small_tree: BTreeMap<usize, usize> = BTreeMap::new(small_size + num_inserts);
+        let small_tree: BTreeMap<usize, usize> = BTreeMap::new(small_size + num_inserts);
         for i in 0..small_size {
             small_tree.insert(i * 2, i); // Even numbers
         }
@@ -2506,7 +2510,7 @@ mod tests {
         let small_elapsed = small_start.elapsed();
 
         // Measure insert time for large tree
-        let mut large_tree: BTreeMap<usize, usize> = BTreeMap::new(large_size + num_inserts);
+        let large_tree: BTreeMap<usize, usize> = BTreeMap::new(large_size + num_inserts);
         for i in 0..large_size {
             large_tree.insert(i * 2, i);
         }
@@ -2569,7 +2573,7 @@ mod tests {
     #[test]
     fn test_rebalance_retry_loop_compiles_and_runs() {
         // Create a tree similar to existing passing tests
-        let mut tree: BTreeMap<u8, u8> = BTreeMap::new(100);
+        let tree: BTreeMap<u8, u8> = BTreeMap::new(100);
 
         // Insert elements in order (like add_100_values test)
         for i in 1..50u8 {
@@ -2595,7 +2599,7 @@ mod tests {
     fn test_rebalance_does_not_panic_with_todo() {
         // Multiple trees of different sizes to exercise rebalance paths
         for capacity in [16, 32, 64, 100] {
-            let mut tree: BTreeMap<usize, usize> = BTreeMap::new(capacity);
+            let tree: BTreeMap<usize, usize> = BTreeMap::new(capacity);
 
             // Insert enough elements to trigger rebalancing
             let count = capacity / 2;
@@ -2624,7 +2628,7 @@ mod tests {
     #[test]
     fn test_rebalance_destination_cell_has_version_and_marker() {
         // Create a tree that will need rebalancing
-        let mut tree: BTreeMap<u32, u32> = BTreeMap::new(32);
+        let tree: BTreeMap<u32, u32> = BTreeMap::new(32);
 
         // Insert values that will cause rebalancing
         // Insert in reverse order to force more movements
@@ -2654,7 +2658,7 @@ mod tests {
     #[test]
     fn test_rebalance_moved_data_is_readable() {
         // Use the same pattern as add_unordered_values which is known to work
-        let mut tree: BTreeMap<u8, String> = BTreeMap::new(16);
+        let tree: BTreeMap<u8, String> = BTreeMap::new(16);
 
         // Insert values in non-sequential order to trigger movements
         tree.insert(5, String::from("Hello"));
@@ -2674,7 +2678,7 @@ mod tests {
     /// each destination cell must independently have its version and marker set.
     #[test]
     fn test_rebalance_multiple_destinations_have_correct_state() {
-        let mut tree: BTreeMap<u32, String> = BTreeMap::new(64);
+        let tree: BTreeMap<u32, String> = BTreeMap::new(64);
 
         // Insert enough values to cause multiple rebalance operations
         for i in 0..50 {
@@ -2705,7 +2709,7 @@ mod tests {
     /// the total number of occupied cells matches the number of inserted keys.
     #[test]
     fn test_source_cell_cleanup_after_rebalance() {
-        let mut tree: BTreeMap<u32, u32> = BTreeMap::new(16);
+        let tree: BTreeMap<u32, u32> = BTreeMap::new(16);
 
         // Insert values in increasing order (simple pattern that works with the tree)
         for i in 1..=10 {
@@ -2749,7 +2753,7 @@ mod tests {
     /// update uses compare_exchange_weak which can spuriously fail under contention.
     #[test]
     fn test_source_cell_version_incremented_after_move() {
-        let mut tree: BTreeMap<u32, String> = BTreeMap::new(8);
+        let tree: BTreeMap<u32, String> = BTreeMap::new(8);
 
         // Insert in order that will require data movement
         tree.insert(5, String::from("first"));
@@ -2789,7 +2793,7 @@ mod tests {
     /// the overwrite logic correctly handles this case.
     #[test]
     fn test_rebalance_overwrites_moved_records_safely() {
-        let mut tree: BTreeMap<u32, String> = BTreeMap::new(16);
+        let tree: BTreeMap<u32, String> = BTreeMap::new(16);
 
         // Insert enough values to trigger rebalance operations
         // The sequential pattern will cause cells to shift during rebalance
@@ -2898,7 +2902,7 @@ mod tests {
     /// This is the simplest case that triggered the bug (now fixed).
     #[test]
     fn test_minimal_insert_between_two_keys() {
-        let mut tree: BTreeMap<u32, &str> = BTreeMap::new(8);
+        let tree: BTreeMap<u32, &str> = BTreeMap::new(8);
 
         tree.insert(10, "ten");
         tree.insert(20, "twenty");
@@ -2940,7 +2944,7 @@ mod tests {
     /// This tests the case where cells might already be packed right.
     #[test]
     fn test_insert_before_packed_cells() {
-        let mut tree: BTreeMap<u32, &str> = BTreeMap::new(8);
+        let tree: BTreeMap<u32, &str> = BTreeMap::new(8);
 
         tree.insert(10, "ten");
         tree.insert(20, "twenty");
@@ -2971,7 +2975,7 @@ mod tests {
     /// Test: Verify each insert individually to ensure data is preserved.
     #[test]
     fn test_trace_individual_inserts() {
-        let mut tree: BTreeMap<u32, &str> = BTreeMap::new(8);
+        let tree: BTreeMap<u32, &str> = BTreeMap::new(8);
 
         tree.insert(10, "ten");
         assert_eq!(tree.get(&10), Some("ten"), "After insert 10");
@@ -2990,7 +2994,7 @@ mod tests {
     /// Test with capacity 4 (minimum reasonable size) to maximize rebalance frequency.
     #[test]
     fn test_minimal_capacity_inserts() {
-        let mut tree: BTreeMap<u32, u32> = BTreeMap::new(4);
+        let tree: BTreeMap<u32, u32> = BTreeMap::new(4);
 
         tree.insert(2, 200);
         assert_eq!(tree.get(&2), Some(200), "After insert 2");
@@ -3012,7 +3016,7 @@ mod tests {
     /// sequential insertions that cause rebalancing.
     #[test]
     fn test_rebalance_sequential_inserts_with_overwrites() {
-        let mut tree: BTreeMap<u32, u32> = BTreeMap::new(8);
+        let tree: BTreeMap<u32, u32> = BTreeMap::new(8);
 
         // Insert sequential values, which will cause rebalance operations
         for i in 1..=10 {
@@ -3038,7 +3042,7 @@ mod tests {
     /// cause cells to shift into positions that already contain data).
     #[test]
     fn test_rebalance_overwrite_with_mixed_inserts() {
-        let mut tree: BTreeMap<u32, u32> = BTreeMap::new(16);
+        let tree: BTreeMap<u32, u32> = BTreeMap::new(16);
 
         // Insert in a pattern that causes significant data movement
         // First, insert some middle values
@@ -3075,7 +3079,7 @@ mod tests {
     /// This test verifies the system works correctly in this scenario.
     #[test]
     fn test_rebalance_destination_cell_with_move_marker_is_overwritten() {
-        let mut tree: BTreeMap<u32, String> = BTreeMap::new(8);
+        let tree: BTreeMap<u32, String> = BTreeMap::new(8);
 
         // Small capacity to maximize rebalance frequency
         // Insert in order that will cause multiple rebalances
@@ -3163,7 +3167,7 @@ mod tests {
     /// dest_index computation (using active_range.start directly) works correctly.
     #[test]
     fn test_rebalance_dest_index_computation_correctness() {
-        let mut tree: BTreeMap<u32, u32> = BTreeMap::new(8);
+        let tree: BTreeMap<u32, u32> = BTreeMap::new(8);
 
         // Insert values that will trigger multiple rebalances
         // The order is designed to stress-test the dest_index computation
@@ -3200,7 +3204,7 @@ mod tests {
     #[test]
     fn test_cell_move_data_never_lost_during_rebalance() {
         // Use a small capacity to force frequent rebalances
-        let mut tree: BTreeMap<u32, String> = BTreeMap::new(4);
+        let tree: BTreeMap<u32, String> = BTreeMap::new(4);
 
         // Insert values in an order that triggers many cell moves
         let test_values: Vec<(u32, String)> = vec![
@@ -3235,7 +3239,7 @@ mod tests {
     /// cells receive proper version/marker before source cells are cleared.
     #[test]
     fn test_cells_not_left_unallocated_after_rebalance() {
-        let mut tree: BTreeMap<i32, i32> = BTreeMap::new(8);
+        let tree: BTreeMap<i32, i32> = BTreeMap::new(8);
 
         // Insert values to fill the tree and trigger rebalances
         for i in 0..20 {
@@ -3274,7 +3278,7 @@ mod tests {
     /// they cause maximum cell movement (each new smallest key shifts all existing cells).
     #[test]
     fn test_reverse_inserts_no_unallocated_cells() {
-        let mut tree: BTreeMap<u32, u32> = BTreeMap::new(8);
+        let tree: BTreeMap<u32, u32> = BTreeMap::new(8);
 
         // Insert in reverse order - this maximizes cell moves during rebalance
         for i in (0..15).rev() {
@@ -3298,7 +3302,7 @@ mod tests {
     /// causing cells to move in complex patterns during rebalance.
     #[test]
     fn test_alternating_insert_patterns() {
-        let mut tree: BTreeMap<i32, String> = BTreeMap::new(8);
+        let tree: BTreeMap<i32, String> = BTreeMap::new(8);
 
         // Insert in alternating high/low pattern
         let keys = [
@@ -3327,7 +3331,7 @@ mod tests {
     /// that data remains accessible after moves complete.
     #[test]
     fn test_move_marker_destination_index_integrity() {
-        let mut tree: BTreeMap<u32, u32> = BTreeMap::new(4);
+        let tree: BTreeMap<u32, u32> = BTreeMap::new(4);
 
         // Small capacity forces many rebalances, each creating Move markers
         for i in 1..=10 {
@@ -3360,7 +3364,7 @@ mod tests {
     /// rebalance transition window.
     #[test]
     fn test_get_follows_move_marker_to_destination() {
-        let mut tree: BTreeMap<i32, i32> = BTreeMap::new(4);
+        let tree: BTreeMap<i32, i32> = BTreeMap::new(4);
 
         // Small capacity forces frequent rebalances which create Move markers
         // Insert in a pattern that causes moves
@@ -3388,7 +3392,7 @@ mod tests {
     /// causes maximum cell movement, ensuring Move markers are exercised.
     #[test]
     fn test_read_through_with_heavy_rebalancing() {
-        let mut tree: BTreeMap<i32, String> = BTreeMap::new(4);
+        let tree: BTreeMap<i32, String> = BTreeMap::new(4);
 
         // Insert in order that maximizes cell movement
         let insert_order = [50, 25, 75, 12, 37, 62, 87, 6, 18, 31, 43, 56, 68, 81, 93];
@@ -3421,7 +3425,7 @@ mod tests {
     /// the search should continue (not return incorrectly).
     #[test]
     fn test_read_through_nonexistent_key_with_move_markers() {
-        let mut tree: BTreeMap<i32, i32> = BTreeMap::new(4);
+        let tree: BTreeMap<i32, i32> = BTreeMap::new(4);
 
         // Create a tree with some values
         tree.insert(10, 100);
@@ -3441,7 +3445,7 @@ mod tests {
     /// creating Move markers that must be followed during lookups.
     #[test]
     fn test_read_through_sequential_inserts() {
-        let mut tree: BTreeMap<u32, u32> = BTreeMap::new(4);
+        let tree: BTreeMap<u32, u32> = BTreeMap::new(4);
 
         for i in 1..=20 {
             tree.insert(i, i * 10);
@@ -3464,7 +3468,7 @@ mod tests {
     /// point to correct destinations even as the tree structure changes.
     #[test]
     fn test_read_through_interleaved_insert_and_get() {
-        let mut tree: BTreeMap<i32, i32> = BTreeMap::new(4);
+        let tree: BTreeMap<i32, i32> = BTreeMap::new(4);
 
         // Interleave inserts and reads
         tree.insert(100, 1000);
@@ -3494,7 +3498,7 @@ mod tests {
     /// in the correct location for efficient insertion.
     #[test]
     fn test_interleaved_even_odd_inserts() {
-        let mut tree: BTreeMap<usize, usize> = BTreeMap::new(200);
+        let tree: BTreeMap<usize, usize> = BTreeMap::new(200);
 
         // Insert even numbers: 0, 2, 4, ..., 198
         for i in 0..100 {
@@ -3563,7 +3567,7 @@ mod tests {
     /// Subsequent reads with Acquire loads must observe the correct final state.
     #[test]
     fn test_multiple_writes_with_release_all_observable() {
-        let mut tree: BTreeMap<u32, String> = BTreeMap::new(8);
+        let tree: BTreeMap<u32, String> = BTreeMap::new(8);
 
         // Each insert uses Release stores for version and marker_state
         tree.insert(10, String::from("ten"));
@@ -3596,7 +3600,7 @@ mod tests {
     fn test_marker_state_release_visible_after_insert() {
         use super::super::cell::MarkerState;
 
-        let mut tree: BTreeMap<u32, u32> = BTreeMap::new(8);
+        let tree: BTreeMap<u32, u32> = BTreeMap::new(8);
 
         tree.insert(1, 100);
 
