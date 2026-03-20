@@ -300,13 +300,21 @@ where
             // Track the range of cells affected for computing block indices
             let mut last_cell_ptr = cell_ptr_start;
 
-            let iter = CellIterator::new(cell_ptr_start, self.data.active_range.end);
+            // Raw-pointer density scan — avoid CellGuard overhead
+            let mut scan_ptr = cell_ptr_start;
+            let scan_end = self.data.active_range.end;
 
-            for cell_guard in iter {
-                last_cell_ptr = cell_guard.inner;
+            loop {
+                if scan_ptr > scan_end {
+                    break;
+                }
 
-                if !cell_guard.is_empty() {
-                    cells_to_move.push_front(cell_guard.inner);
+                last_cell_ptr = scan_ptr;
+
+                let cell = unsafe { &*scan_ptr };
+                let key_ref = unsafe { &*cell.key.get() };
+                if key_ref.is_some() {
+                    cells_to_move.push_front(scan_ptr);
                 }
 
                 let numer = if for_insertion {
@@ -320,6 +328,7 @@ where
                 }
 
                 count += 1;
+                scan_ptr = unsafe { scan_ptr.add(1) };
             }
 
             // There are different strategies available for rebalancing
