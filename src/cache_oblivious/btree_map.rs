@@ -1,5 +1,4 @@
 use std::borrow::Borrow;
-use std::collections::VecDeque;
 use std::fmt::{self, Debug};
 use std::ops::Range;
 use std::sync::atomic::Ordering;
@@ -306,7 +305,7 @@ where
         // trying to move, invalidating our snapshot of which cells need to be relocated.
         'retry: loop {
             let mut count = 1;
-            let mut cells_to_move: VecDeque<*const Cell<K, V>> = VecDeque::new();
+            let mut cells_to_move: Vec<*const Cell<K, V>> = Vec::new();
 
             // Track the range of cells affected for computing block indices
             let mut last_cell_ptr = cell_ptr_start;
@@ -325,7 +324,7 @@ where
                 let cell = unsafe { &*scan_ptr };
                 let key_ref = unsafe { &*cell.key.get() };
                 if key_ref.is_some() {
-                    cells_to_move.push_front(scan_ptr);
+                    cells_to_move.push(scan_ptr);
                 }
 
                 let numer = if for_insertion {
@@ -396,14 +395,11 @@ where
             let num_cells = cells_to_move.len();
             let range_size = count; // Total positions in the rebalance range
 
-            // cells_to_move is in reverse order (rightmost cell first due to push_front)
-            // So cells_to_move[0] is the rightmost cell, cells_to_move[num_cells-1] is leftmost
-            // We want rightmost cell at highest position, leftmost at lowest position
-            for (i, cell_ptr) in cells_to_move.iter().enumerate() {
-                // Calculate destination position for this cell.
-                // Cell index in sorted order: num_cells - 1 - i (since cells_to_move is reversed)
-                // Position formula: cell_ptr_start + (sorted_idx + 1) * range_size / (num_cells + 1)
-                let sorted_idx = num_cells - 1 - i;
+            // cells_to_move is in forward order (leftmost cell first due to push)
+            // Process rightmost cells first to avoid overwriting unmoved cells.
+            for (ri, cell_ptr) in cells_to_move.iter().rev().enumerate() {
+                // ri=0 is rightmost cell (sorted_idx = num_cells-1), ri=num_cells-1 is leftmost (sorted_idx=0)
+                let sorted_idx = num_cells - 1 - ri;
                 let dest_offset = (sorted_idx + 1) * range_size / (num_cells + 1);
                 // SAFETY: dest_offset is within [0, range_size), and cell_ptr_start + range_size
                 // is within the valid PMA region (verified by density scan above)

@@ -57,7 +57,7 @@ across all operations.
 - PMA density invariants must be preserved
 
 ## What's Been Tried
-### Wins (total -74% from 438ms → 115ms)
+### Wins (total -74% from 438ms → 116ms)
 1. **SeqCst→Acquire in from_raw** + **lazy move_dest load** (-1.9%): Reduced atomic ordering cost and skipped unnecessary move_dest load for non-Move cells.
 2. **Remove Box<dyn Error> from from_raw/update_marker_state** (-7.2%): Eliminated heap allocation on error paths. Huge impact on lookups (-19%).
 3. **Remove OnceCell from CellGuard** (-5.8%): cache() returns owned data directly, eliminating double-clone.
